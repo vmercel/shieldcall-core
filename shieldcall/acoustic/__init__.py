@@ -15,6 +15,16 @@ from .cascade import (
     evaluate_cascade,
     prob_to_llr,
 )
+from .tau0 import (
+    InsufficientShadowDataError,
+    Tau0CellFit,
+    Tau0Evaluation,
+    Tau0Fit,
+    Tau0Row,
+    evaluate_tau0,
+    fit_tau0,
+    rows_from_shadow_records,
+)
 from .passport import (
     ChannelPassport,
     PassportVector,
@@ -39,6 +49,14 @@ __all__ = [
     "WindowBuilder",
     "evaluate_cascade",
     "prob_to_llr",
+    "InsufficientShadowDataError",
+    "Tau0CellFit",
+    "Tau0Evaluation",
+    "Tau0Fit",
+    "Tau0Row",
+    "evaluate_tau0",
+    "fit_tau0",
+    "rows_from_shadow_records",
     "extract_frame_features",
     "FEATURE_DIM",
     "extract_residual_fingerprint",
