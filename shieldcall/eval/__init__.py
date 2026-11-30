@@ -22,6 +22,12 @@ from .time_to_warning import (
     run_repeated,
     summarize_runs,
 )
+from .windowed_tier1 import (
+    InsufficientWindowDataError,
+    WindowScoreRow,
+    measure_windowed,
+    rows_from_shadow_records,
+)
 
 __all__ = [
     "EvalSample",
@@ -48,4 +54,8 @@ __all__ = [
     "measure_time_to_warning",
     "run_repeated",
     "summarize_runs",
+    "InsufficientWindowDataError",
+    "WindowScoreRow",
+    "measure_windowed",
+    "rows_from_shadow_records",
 ]
