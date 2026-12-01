@@ -1,0 +1,9 @@
+.git
+data
+docs
+paper
+tests
+phases
+**/__pycache__
+*.npz
+*.zip

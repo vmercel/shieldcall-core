@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: shieldcall-core
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: SHIELDCALL_SIDECAR_TOKEN
+        generateValue: true
