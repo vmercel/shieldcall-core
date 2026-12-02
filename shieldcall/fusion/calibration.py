@@ -20,6 +20,7 @@ owns the train / calibration / test separation.
 
 from __future__ import annotations
 
+import math
 from typing import Dict, Mapping, Sequence, Tuple
 
 import numpy as np
@@ -211,3 +212,77 @@ class PerCellCalibrator:
         """Calibrated LLRs for raw ``scores`` in ``cell``."""
         a, b = self.map_for(cell)
         return a * np.asarray(scores, dtype=float) + b
+
+    def to_dict(self) -> dict:
+        """JSON-ready fitted maps, as saved by ADR-023 (ADR-023 item 5).
+
+        Fallback cells are included in ``maps`` (mapped to the pooled
+        map, as ``fit`` stores them) and listed separately in
+        ``fallback_cells``, so a loaded calibrator reproduces the
+        fitted one exactly.
+        """
+        return {
+            "min_class_count": int(self.min_class_count),
+            "pooled": [float(self.pooled[0]), float(self.pooled[1])],
+            "maps": {
+                str(cell): [float(a), float(b)]
+                for cell, (a, b) in sorted(self.maps.items())
+            },
+            "fallback_cells": sorted(str(cell) for cell in self.fallback_cells),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping) -> "PerCellCalibrator":
+        """Rebuild a calibrator saved by :meth:`to_dict`.
+
+        Refuses non-finite maps, a missing or non-finite pooled map,
+        fallback cells with no map, and fallback maps that differ
+        from the pooled map, so a hand-edited file cannot silently
+        become a different calibration.
+        """
+        if not isinstance(data, Mapping):
+            raise ValueError("calibrator must be a JSON object")
+        try:
+            min_class_count = int(data["min_class_count"])
+            pooled = (float(data["pooled"][0]), float(data["pooled"][1]))
+            raw_maps = data["maps"]
+            raw_fallback = data.get("fallback_cells", [])
+        except (KeyError, TypeError, ValueError, IndexError) as exc:
+            raise ValueError(
+                "calibrator needs min_class_count, a pooled [a, b] pair, "
+                "and a maps object of [a, b] pairs"
+            ) from exc
+        if min_class_count < 1:
+            raise ValueError("min_class_count must be at least 1")
+        if not all(math.isfinite(v) for v in pooled):
+            raise ValueError("pooled map must be finite")
+        if not isinstance(raw_maps, Mapping) or not raw_maps:
+            raise ValueError("calibrator maps must be a non-empty object")
+        maps: Dict[str, Tuple[float, float]] = {}
+        for cell, pair in raw_maps.items():
+            try:
+                a, b = float(pair[0]), float(pair[1])
+            except (TypeError, ValueError, IndexError) as exc:
+                raise ValueError(
+                    f"map for cell {cell!r} must be an [a, b] pair"
+                ) from exc
+            if not (math.isfinite(a) and math.isfinite(b)):
+                raise ValueError(f"map for cell {cell!r} must be finite")
+            maps[str(cell)] = (a, b)
+        fallback = set()
+        for cell in raw_fallback:
+            cell = str(cell)
+            if cell not in maps:
+                raise ValueError(
+                    f"fallback cell {cell!r} has no map in the calibrator"
+                )
+            if maps[cell] != pooled:
+                raise ValueError(
+                    f"fallback cell {cell!r} must map to the pooled map"
+                )
+            fallback.add(cell)
+        calibrator = cls(min_class_count=min_class_count)
+        calibrator.maps = maps
+        calibrator.pooled = pooled
+        calibrator.fallback_cells = fallback
+        return calibrator
