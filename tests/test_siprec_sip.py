@@ -565,7 +565,11 @@ def test_sip_listener_answers_over_loopback():
                     _single_label_invite(sdp=sdp).encode(),
                     ("127.0.0.1", listener.bound_port),
                 )
-                data, _ = sender.recvfrom(65535)
+                # The listener shares this event loop, so a blocking
+                # recvfrom here would starve it and always time out.
+                data, _ = await asyncio.get_running_loop().run_in_executor(
+                    None, sender.recvfrom, 65535
+                )
                 await asyncio.sleep(0.05)
                 rtp_listener = next(iter(listener._rtp_listeners.values()))
                 sender.sendto(
