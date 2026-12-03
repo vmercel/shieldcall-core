@@ -8,12 +8,13 @@ nothing here touches the pipeline, the fusion engine, or any live
 decision path. CSCF stays the production fusion.
 
 Trigger proxies, stated plainly because TDD specifies the exact
-forms and they are not built yet: the change-point trigger uses a
-latched StreamingCUSUM alarm, not the BOCPD posterior of TDD
-section 6.7; the requested-action trigger uses a latched SDTG
-stage in HARVEST or PAYMENT, not the factorial requested-action
-state of TDD section 7.3. Both proxies are replaced by the exact
-forms in follow-up slices without changing this interface.
+forms and they are not all built yet: the change-point trigger
+uses a latched StreamingCUSUM alarm unless the caller supplies
+a BOCPD posterior (TDD section 6.7, ADR-024), in which case
+the posterior above 0.5 decides and the source is recorded;
+the requested-action trigger uses a latched SDTG stage in
+HARVEST or PAYMENT, not the factorial requested-action state
+of TDD section 7.3, until the exact form replaces it.
 
 Labels follow the repo convention: 1 = spoof, 0 = bona fide.
 Tier 1 scores are spoof scores: higher means more spoof-like.
@@ -30,6 +31,8 @@ from dataclasses import dataclass
 from typing import Callable, FrozenSet, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+from .bocpd import CHANGEPOINT_POSTERIOR_THRESHOLD
 
 # TDD section 6.5: random audit probability per window.
 DEFAULT_AUDIT_PROBABILITY = 0.02
@@ -202,6 +205,8 @@ class CascadeDecision:
     requested_action: bool
     audit_draw: float
     audit_triggered: bool
+    changepoint_posterior: Optional[float] = None
+    changepoint_source: str = "none"
 
 
 class CascadeTrigger:
@@ -243,8 +248,33 @@ class CascadeTrigger:
         *,
         changepoint: bool = False,
         requested_action: bool = False,
+        changepoint_posterior: Optional[float] = None,
     ) -> CascadeDecision:
+        """Decide whether Tier 1 should look at this window.
+
+        ``changepoint`` is the latched CUSUM alarm. When
+        ``changepoint_posterior`` is supplied it is the
+        BOCPD change probability h_t (ADR-024) and it
+        decides instead: the reason holds exactly when
+        it exceeds 0.5. Supplying both is refused, so
+        two change-point sources never decide one window
+        silently.
+        """
         llr = float(tier0_llr)
+        if changepoint_posterior is not None:
+            posterior = float(changepoint_posterior)
+            if not math.isfinite(posterior) or not 0.0 <= posterior <= 1.0:
+                raise ValueError("changepoint_posterior must be in [0, 1]")
+            if changepoint:
+                raise ValueError(
+                    "changepoint alarm and changepoint_posterior cannot both decide one window"
+                )
+            changepoint_active = posterior > CHANGEPOINT_POSTERIOR_THRESHOLD
+            changepoint_source = "bocpd"
+        else:
+            posterior = None
+            changepoint_active = bool(changepoint)
+            changepoint_source = "cusum" if changepoint else "none"
         if not math.isfinite(llr):
             raise ValueError("tier0_llr must be finite")
         # One draw per window, including the first, so the draw
@@ -257,7 +287,7 @@ class CascadeTrigger:
             reasons.add(self.REASON_FIRST_WINDOW)
         if llr > self.config.tau0:
             reasons.add(self.REASON_TIER0_LLR)
-        if changepoint:
+        if changepoint_active:
             reasons.add(self.REASON_CHANGEPOINT)
         if requested_action:
             reasons.add(self.REASON_REQUESTED_ACTION)
@@ -269,10 +299,12 @@ class CascadeTrigger:
             triggered=bool(reasons),
             reasons=frozenset(reasons),
             tier0_llr=llr,
-            changepoint=bool(changepoint),
+            changepoint=bool(changepoint_active),
             requested_action=bool(requested_action),
             audit_draw=draw,
             audit_triggered=bool(audit),
+            changepoint_posterior=posterior,
+            changepoint_source=changepoint_source,
         )
 
     def reset(self) -> None:

@@ -22,6 +22,14 @@ from .time_to_warning import (
     run_repeated,
     summarize_runs,
 )
+from .bocpd import (
+    BocpdReport,
+    BocpdSequence,
+    InsufficientBocpdDataError,
+    MIN_HANDOFF_AUC,
+    bocpd_score,
+    evaluate_bocpd,
+)
 from .tier1_calibration import (
     CellCalibration,
     InsufficientCalibrationDataError,
@@ -68,6 +76,12 @@ __all__ = [
     "WindowScoreRow",
     "measure_windowed",
     "rows_from_shadow_records",
+    "BocpdReport",
+    "BocpdSequence",
+    "InsufficientBocpdDataError",
+    "MIN_HANDOFF_AUC",
+    "bocpd_score",
+    "evaluate_bocpd",
     "CellCalibration",
     "InsufficientCalibrationDataError",
     "SPREAD_REDUCTION_TARGET",

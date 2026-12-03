@@ -1,6 +1,12 @@
 from .scorer import AcousticDeepfakeScorer, AcousticScore, PrototypeMemory
 from .features import extract_frame_features, FEATURE_DIM
 from .residual import extract_residual_fingerprint, ResidualFingerprint
+from .bocpd import (
+    BocpdConfig,
+    BocpdDetector,
+    BocpdStep,
+    VoiceContinuity,
+)
 from .cascade import (
     CascadeConfig,
     CascadeDecision,
@@ -37,6 +43,10 @@ __all__ = [
     "AcousticDeepfakeScorer",
     "AcousticScore",
     "PrototypeMemory",
+    "BocpdConfig",
+    "BocpdDetector",
+    "BocpdStep",
+    "VoiceContinuity",
     "CascadeConfig",
     "CascadeDecision",
     "CascadeReport",

@@ -161,6 +161,13 @@ class ShadowWindowRecord:
     # was never scored, so no latency is computed from it.
     decision_monotonic_sec: Optional[float] = None
     tier1_monotonic_sec: Optional[float] = None
+    # BOCPD change-point evidence (ADR-024). The latched
+    # posterior when a caller supplied one, and the source
+    # that decided the change-point reason ("bocpd",
+    # "cusum", or "none"). Absent on the pipeline path,
+    # which still feeds the CUSUM alarm.
+    changepoint_posterior: Optional[float] = None
+    changepoint_source: str = "none"
 
 
 # A scorer scores one window and returns a Tier1Result.
@@ -204,6 +211,7 @@ class ShadowObserver:
         self._llr_sum = 0.0
         self._llr_samples = 0
         self._changepoint_latched = False
+        self._changepoint_posterior_latched: Optional[float] = None
         self._requested_action_latched = False
         self._last_factorial: Optional[FactorialState] = None
         self._last_sdtg_stage: Optional[str] = None
@@ -258,6 +266,7 @@ class ShadowObserver:
         tier0_llr: float,
         changepoint_alarm: bool,
         cscf_risk: Optional[FusedRisk] = None,
+        changepoint_posterior: Optional[float] = None,
     ) -> Optional[ShadowWindowRecord]:
         """Feed one hop of audio; return a record when a window completes.
 
@@ -269,11 +278,25 @@ class ShadowObserver:
         the speech hops of the window, weighted by sample
         count, and the window LLR is the mean. Non-speech
         hops contribute nothing to the window or the LLR.
+        ``changepoint_posterior`` is the BOCPD change
+        probability h_t (ADR-024) when a caller has one;
+        the largest value in the window is latched, and
+        supplying it together with a CUSUM alarm is
+        refused by the trigger. The pipeline passes no
+        posterior, so its CUSUM path is unchanged.
         """
         if cscf_risk is not None:
             self._last_cscf = cscf_risk
         if changepoint_alarm:
             self._changepoint_latched = True
+        if changepoint_posterior is not None:
+            posterior = float(changepoint_posterior)
+            if not (0.0 <= posterior <= 1.0):
+                raise ValueError("changepoint_posterior must be in [0, 1]")
+            current = self._changepoint_posterior_latched
+            self._changepoint_posterior_latched = (
+                posterior if current is None else max(current, posterior)
+            )
         arr = np.asarray(hop_samples, dtype=np.float32)
         if bool(is_speech) and arr.size:
             self._llr_sum += float(tier0_llr) * int(arr.size)
@@ -286,6 +309,7 @@ class ShadowObserver:
             mean_llr,
             changepoint=self._changepoint_latched,
             requested_action=self._requested_action_latched,
+            changepoint_posterior=self._changepoint_posterior_latched,
         )
         factorial = self._last_factorial
         cscf = self._last_cscf
@@ -303,10 +327,13 @@ class ShadowObserver:
             cscf_risk_score=float(cscf.risk_score) if cscf is not None else None,
             cscf_tier=str(cscf.tier) if cscf is not None else None,
             decision_monotonic_sec=time.monotonic(),
+            changepoint_posterior=decision.changepoint_posterior,
+            changepoint_source=decision.changepoint_source,
         )
         self._llr_sum = 0.0
         self._llr_samples = 0
         self._changepoint_latched = False
+        self._changepoint_posterior_latched = None
         self._requested_action_latched = False
         with self._lock:
             self._windows.append(record)
@@ -478,6 +505,7 @@ class ShadowObserver:
         self._llr_sum = 0.0
         self._llr_samples = 0
         self._changepoint_latched = False
+        self._changepoint_posterior_latched = None
         self._requested_action_latched = False
         self._last_factorial = None
         self._last_sdtg_stage = None
