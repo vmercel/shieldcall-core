@@ -23,6 +23,13 @@ with the same reason. No score is ever invented. Shadow
 code must never fail a call, so every scorer exception
 is caught and recorded.
 
+A fitted calibration adopted by the operator (ADR-025)
+is applied by the observer to scores that arrive
+uncalibrated, in the record's channel cell, and its
+source is recorded on the record. A scorer-calibrated
+result is kept as scored and never calibrated a second
+time.
+
 Speaker labels: the factorial model needs a speaker
 because only far-end turns can constitute a requested
 action (ADR-017 item 4). ASR fragments carry ``remote``,
@@ -37,6 +44,7 @@ than raising into the call path.
 from __future__ import annotations
 
 import queue
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -71,6 +79,34 @@ REASON_TIER1_UNAVAILABLE = "tier1 unavailable"
 REASON_TIER1_ERROR = "tier1 error"
 REASON_QUEUE_FULL = "queue full; window dropped"
 REASON_SHADOW_CLOSED = "shadow closed"
+
+# Where a record's calibrated LLR came from (ADR-025). "none"
+# means no calibration was applied; "scorer" means the Tier 1
+# scorer supplied the LLR itself; "shadow" means the observer
+# applied its fitted calibrator to an uncalibrated score.
+# A scorer-calibrated result is never calibrated a second
+# time by the observer.
+TIER1_CALIBRATION_NONE = "none"
+TIER1_CALIBRATION_SCORER = "scorer"
+TIER1_CALIBRATION_SHADOW = "shadow"
+
+# Channel cell used when no cell is supplied for a window
+# (ADR-025). The calibrator maps it to the pooled map under
+# the ADR-005 unknown-cell rule.
+DEFAULT_CELL = "unknown"
+
+
+def _validate_cell(cell: object, *, what: str = "cell") -> str:
+    """A non-empty channel cell string; an empty one is refused.
+
+    A blank cell silently scored under the pooled map would
+    be indistinguishable from an honestly unknown channel,
+    so it is an error at the boundary, not a default.
+    """
+    value = str(cell).strip()
+    if not value:
+        raise ValueError(f"{what} must be a non-empty string")
+    return value
 
 _FAR_SPEAKERS = {
     "far", "far_end", "far-end", "caller", "agent", "scammer", "remote",
@@ -112,6 +148,14 @@ class ShadowConfig:
     seed: Optional[int] = None
     requested_action_threshold: float = 0.5
     queue_size: int = DEFAULT_QUEUE_SIZE
+    # Channel cell every window is labelled with unless the
+    # caller supplies one per window (ADR-025). "unknown"
+    # means the channel is not known, and a fitted
+    # calibrator maps it to the pooled map. It is a
+    # configured label, never estimated from audio here:
+    # the Channel Passport is not wired into the pipeline
+    # in this slice.
+    default_cell: str = DEFAULT_CELL
 
     def __post_init__(self) -> None:
         if self.sample_rate <= 0:
@@ -120,6 +164,7 @@ class ShadowConfig:
             raise ValueError("requested_action_threshold must be in [0, 1]")
         if self.queue_size < 1:
             raise ValueError("queue_size must be at least 1")
+        self.default_cell = _validate_cell(self.default_cell, what="default_cell")
 
 
 @dataclass
@@ -149,12 +194,26 @@ class ShadowWindowRecord:
     sdtg_stage: Optional[str]
     cscf_risk_score: Optional[float]
     cscf_tier: Optional[str]
+    # Channel cell the window was scored under (ADR-025):
+    # the per-window cell supplied to observe_frame, or the
+    # observer's default cell. Downstream adapters read
+    # this instead of being handed cells from outside.
+    cell: str = DEFAULT_CELL
     tier1_score: Optional[float] = None
     tier1_llr: Optional[float] = None
     tier1_calibrated: bool = False
     tier1_model_sha256: Optional[str] = None
     tier1_unavailable_reason: Optional[str] = None
     tier1_dropped: bool = False
+    # Where the calibrated LLR came from, when one is
+    # present: "scorer" (the scorer supplied it) or
+    # "shadow" (the observer applied its fitted
+    # calibrator); "none" when uncalibrated (ADR-025).
+    tier1_calibration_source: str = TIER1_CALIBRATION_NONE
+    # Set only when applying the observer's calibrator
+    # failed: the score is then kept uncalibrated, never
+    # lost and never given an invented LLR (ADR-025).
+    tier1_calibration_error: Optional[str] = None
     # Wall-clock stamps for time-to-warning measurement
     # (ADR-019). Set from time.monotonic, never from audio
     # time. The Tier 1 stamp stays None on any record that
@@ -193,6 +252,7 @@ class ShadowObserver:
         *,
         scorer_factory: Optional[ScorerFactory] = None,
         tier1_scorer: Optional[object] = None,
+        tier1_calibrator: Optional[object] = None,
     ):
         self.config = config or ShadowConfig()
         cascade_config = CascadeConfig(
@@ -207,6 +267,13 @@ class ShadowObserver:
         self._scorer_factory = scorer_factory
         self._scorer = tier1_scorer
         self._scorer_tried = tier1_scorer is not None
+        # Fitted per-cell calibrator adopted by the operator
+        # (ADR-025): any object with llr(cell, score). Applied
+        # only to scores that arrive uncalibrated, on the
+        # worker thread; never over a scorer-calibrated LLR.
+        # None means no fitted calibration is adopted, and
+        # records stay uncalibrated exactly as in ADR-018.
+        self._tier1_calibrator = tier1_calibrator
         self._tier1_unavailable_reason: Optional[str] = None
         self._llr_sum = 0.0
         self._llr_samples = 0
@@ -239,6 +306,17 @@ class ShadowObserver:
         self._scorer_tried = True
         self._tier1_unavailable_reason = None
 
+    def set_tier1_calibrator(self, calibrator: object) -> None:
+        """Install a fitted Tier 1 calibrator (ADR-025).
+
+        The calibrator must expose ``llr(cell, score)``.
+        It is applied only to scores that arrive
+        uncalibrated; a scorer-calibrated result is kept
+        as scored. Installing one does not re-score
+        windows already recorded.
+        """
+        self._tier1_calibrator = calibrator
+
     # -- feeding ------------------------------------------------------
 
     def observe_turn(
@@ -267,6 +345,7 @@ class ShadowObserver:
         changepoint_alarm: bool,
         cscf_risk: Optional[FusedRisk] = None,
         changepoint_posterior: Optional[float] = None,
+        cell: Optional[str] = None,
     ) -> Optional[ShadowWindowRecord]:
         """Feed one hop of audio; return a record when a window completes.
 
@@ -284,7 +363,15 @@ class ShadowObserver:
         supplying it together with a CUSUM alarm is
         refused by the trigger. The pipeline passes no
         posterior, so its CUSUM path is unchanged.
+        ``cell`` is the window's channel cell (ADR-025):
+        when None, the configured default cell is used.
+        The cell is recorded on the window and used by a
+        fitted calibrator; it is a configured label, never
+        estimated from audio here.
         """
+        window_cell = (
+            _validate_cell(cell) if cell is not None else self.config.default_cell
+        )
         if cscf_risk is not None:
             self._last_cscf = cscf_risk
         if changepoint_alarm:
@@ -326,6 +413,7 @@ class ShadowObserver:
             sdtg_stage=self._last_sdtg_stage,
             cscf_risk_score=float(cscf.risk_score) if cscf is not None else None,
             cscf_tier=str(cscf.tier) if cscf is not None else None,
+            cell=window_cell,
             decision_monotonic_sec=time.monotonic(),
             changepoint_posterior=decision.changepoint_posterior,
             changepoint_source=decision.changepoint_source,
@@ -452,10 +540,39 @@ class ShadowObserver:
             # result belongs to the discarded call: drop it
             # rather than filling a record no one reads.
             return
+        # Calibration is applied exactly once (ADR-025). A
+        # scorer-calibrated result is kept as scored: the
+        # observer's fitted maps are never applied over a
+        # fitted LLR. Otherwise the observer's calibrator,
+        # when one is adopted, maps the raw score in the
+        # record's cell. A calibrator failure keeps the
+        # score uncalibrated and records the error; it
+        # never loses the score or invents an LLR.
+        llr = result.llr
+        calibrated = bool(result.calibrated)
+        source = TIER1_CALIBRATION_SCORER if calibrated else TIER1_CALIBRATION_NONE
+        calibration_error: Optional[str] = None
+        calibrator = self._tier1_calibrator
+        if not calibrated and calibrator is not None:
+            try:
+                candidate = float(calibrator.llr(record.cell, float(result.score)))  # type: ignore[attr-defined]
+            except Exception as exc:
+                calibration_error = f"tier1 calibration failed: {exc}"
+            else:
+                if math.isfinite(candidate):
+                    llr = candidate
+                    calibrated = True
+                    source = TIER1_CALIBRATION_SHADOW
+                else:
+                    calibration_error = (
+                        "tier1 calibration returned a non-finite LLR"
+                    )
         with self._lock:
             record.tier1_score = float(result.score)
-            record.tier1_llr = result.llr
-            record.tier1_calibrated = bool(result.calibrated)
+            record.tier1_llr = None if llr is None else float(llr)
+            record.tier1_calibrated = calibrated
+            record.tier1_calibration_source = source
+            record.tier1_calibration_error = calibration_error
             record.tier1_model_sha256 = result.model_sha256
             record.tier1_monotonic_sec = time.monotonic()
 
@@ -545,12 +662,16 @@ def scorer_factory_for_model(model_path: str) -> ScorerFactory:
 
 
 __all__ = [
+    "DEFAULT_CELL",
     "DEFAULT_QUEUE_SIZE",
     "REASON_NO_SCORER",
     "REASON_QUEUE_FULL",
     "REASON_SHADOW_CLOSED",
     "REASON_TIER1_ERROR",
     "REASON_TIER1_UNAVAILABLE",
+    "TIER1_CALIBRATION_NONE",
+    "TIER1_CALIBRATION_SCORER",
+    "TIER1_CALIBRATION_SHADOW",
     "ShadowConfig",
     "ShadowObserver",
     "ShadowWindowRecord",

@@ -40,9 +40,11 @@ installed.
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass, field, replace
-from typing import Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -580,4 +582,55 @@ __all__ = [
     "apply_calibration",
     "evaluate_tier1_calibration",
     "fit_tier1_calibration",
+    "load_tier1_calibrator",
+    "tier1_calibrator_from_dict",
 ]
+
+
+def tier1_calibrator_from_dict(data: Mapping) -> PerCellCalibrator:
+    """Rebuild a fitted calibrator from a saved calibration (ADR-025).
+
+    Accepts exactly the two formats the codebase writes: a
+    ``PerCellCalibrator`` serialisation directly, or a
+    ``Tier1Calibration`` report, which carries that same
+    serialisation under its ``"calibrator"`` key (the format
+    the ADR-023 script writes with ``--calibration-out``).
+    Validation is ``PerCellCalibrator.from_dict`` itself,
+    so a hand-edited file cannot silently become a
+    different calibration.
+    """
+    if not isinstance(data, Mapping):
+        raise ValueError("tier1 calibration must be a JSON object")
+    payload = data.get("calibrator", data)
+    if not isinstance(payload, Mapping):
+        raise ValueError("tier1 calibration 'calibrator' must be a JSON object")
+    return PerCellCalibrator.from_dict(payload)
+
+
+def load_tier1_calibrator(path: Union[str, Path]) -> PerCellCalibrator:
+    """Load a fitted calibrator from one JSON file (ADR-025).
+
+    Fail-closed: a missing file, malformed JSON, or a map
+    refused by the ADR-023 validation raises ``ValueError``
+    naming the path, instead of returning an uncalibrated
+    or guessed calibrator. The caller that asked for
+    calibration must refuse to run, not run uncalibrated.
+    """
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(
+            f"cannot read tier1 calibration file {str(path)!r}: {exc}"
+        ) from exc
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"tier1 calibration file {str(path)!r} is not valid JSON: {exc}"
+        ) from exc
+    try:
+        return tier1_calibrator_from_dict(data)
+    except ValueError as exc:
+        raise ValueError(
+            f"tier1 calibration file {str(path)!r} refused: {exc}"
+        ) from exc

@@ -59,6 +59,19 @@ class PipelineConfig:
     # reason, and no score is invented.
     shadow_tier1_model_path: Optional[str] = None
     shadow_requested_action_threshold: float = 0.5
+    # Fitted per-cell Tier 1 calibration adopted in shadow
+    # (ADR-025): path to the JSON maps file written by the
+    # ADR-023 script. None means no fitted calibration is
+    # adopted and shadow records stay uncalibrated, as
+    # before. A path that cannot be read or whose maps
+    # are refused fails construction, so the pipeline
+    # never runs uncalibrated under a calibration request.
+    shadow_tier1_calibration_path: Optional[str] = None
+    # Channel cell every shadow window is labelled with
+    # (ADR-025). A configured label for a trunk or test
+    # rig whose channel is known, never estimated from
+    # audio here; "unknown" maps to the pooled map.
+    shadow_cell: str = "unknown"
 
 
 @dataclass
@@ -114,11 +127,19 @@ class ShieldCallPipeline:
                 ShadowObserver,
                 scorer_factory_for_model,
             )
+            from .eval.tier1_calibration import load_tier1_calibrator
 
             factory = None
             if self.config.shadow_tier1_model_path is not None:
                 factory = scorer_factory_for_model(
                     self.config.shadow_tier1_model_path
+                )
+            calibrator = None
+            if self.config.shadow_tier1_calibration_path is not None:
+                # Fail-closed: a missing or refused maps file
+                # raises here, before any call is scored.
+                calibrator = load_tier1_calibrator(
+                    self.config.shadow_tier1_calibration_path
                 )
             self.shadow = ShadowObserver(
                 ShadowConfig(
@@ -127,8 +148,10 @@ class ShieldCallPipeline:
                     tau0=self.config.shadow_tau0,
                     seed=self.config.shadow_audit_seed,
                     requested_action_threshold=self.config.shadow_requested_action_threshold,
+                    default_cell=self.config.shadow_cell,
                 ),
                 scorer_factory=factory,
+                tier1_calibrator=calibrator,
             )
 
     @property

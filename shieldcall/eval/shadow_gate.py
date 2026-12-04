@@ -756,8 +756,11 @@ def gate_rows_from_shadow_records(
     operator's label per record, ``timestamps`` the
     wall-clock time per record, both aligned by
     position; a length mismatch raises. The shadow
-    record carries no label, timestamp, or cell, and
-    none is invented here. Only records Tier 1
+    record carries no label or timestamp, and none is
+    invented here. When no cells are supplied, each
+    record's own cell (ADR-025) is used; records built
+    before that carry no cell and fall back to
+    "unknown". Only records Tier 1
     actually scored carry a score; unscored records
     become rows with no score and their unavailability
     reason, counted in the returned exclusions dict.
@@ -782,7 +785,7 @@ def gate_rows_from_shadow_records(
     if isinstance(cells, str):
         cell_list = [cells] * len(records)
     elif cells is None:
-        cell_list = ["unknown"] * len(records)
+        cell_list = [str(getattr(r, "cell", "unknown") or "unknown") for r in records]
     else:
         cell_list = list(cells)  # type: ignore[arg-type]
         if len(cell_list) != len(records):

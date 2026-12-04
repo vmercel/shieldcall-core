@@ -485,7 +485,8 @@ def rows_from_shadow_records(
     for a queue-dropped window, or ``"pending"`` for
     a record read before the background worker filled
     it. The calibrated LLR is used only when the
-    record is marked calibrated.
+    record is marked calibrated. When ``cells`` is not
+    supplied, each record's own cell (ADR-025) is used.
     """
     records = list(records)
     labels = list(labels)
@@ -497,7 +498,10 @@ def rows_from_shadow_records(
     if isinstance(cells, str):
         cell_list = [cells] * len(records)
     elif cells is None:
-        cell_list = ["unknown"] * len(records)
+        # ADR-025: the record carries the cell it was scored
+        # under; records built before that carry no cell
+        # attribute and fall back to "unknown".
+        cell_list = [str(getattr(r, "cell", "unknown") or "unknown") for r in records]
     else:
         cell_list = list(cells)  # type: ignore[arg-type]
         if len(cell_list) != len(records):
