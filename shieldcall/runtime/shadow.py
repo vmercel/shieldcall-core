@@ -30,6 +30,15 @@ source is recorded on the record. A scorer-calibrated
 result is kept as scored and never calibrated a second
 time.
 
+The channel cell on a record comes from the caller:
+a configured default cell, a per-window cell, or
+(ADR-026) the Channel Passport estimate the pipeline
+hands in. The observer also records the passport's
+support score and abstention flag when the caller
+supplies them. It decides nothing from any of them:
+they never touch the trigger, the factorial state,
+or the CSCF risk on the record.
+
 Speaker labels: the factorial model needs a speaker
 because only far-end turns can constitute a requested
 action (ADR-017 item 4). ASR fragments carry ``remote``,
@@ -149,12 +158,14 @@ class ShadowConfig:
     requested_action_threshold: float = 0.5
     queue_size: int = DEFAULT_QUEUE_SIZE
     # Channel cell every window is labelled with unless the
-    # caller supplies one per window (ADR-025). "unknown"
+    # caller supplies one per window (ADR-025), or the
+    # pipeline supplies an estimated one (ADR-026). "unknown"
     # means the channel is not known, and a fitted
-    # calibrator maps it to the pooled map. It is a
-    # configured label, never estimated from audio here:
-    # the Channel Passport is not wired into the pipeline
-    # in this slice.
+    # calibrator maps it to the pooled map. A configured
+    # cell other than "unknown" is a label the operator
+    # knows (a trunk or test rig) and wins over an
+    # estimate; the pipeline passes an estimated cell
+    # only when this default is "unknown".
     default_cell: str = DEFAULT_CELL
 
     def __post_init__(self) -> None:
@@ -199,6 +210,14 @@ class ShadowWindowRecord:
     # observer's default cell. Downstream adapters read
     # this instead of being handed cells from outside.
     cell: str = DEFAULT_CELL
+    # Channel Passport evidence for the window (ADR-026):
+    # the support score rho and the abstention flag of
+    # the latest passport emission when the window
+    # completed. None when no passport had been emitted
+    # yet, or the caller runs no passport. Recorded
+    # only; the observer decides nothing from either.
+    passport_rho: Optional[float] = None
+    passport_out_of_support: Optional[bool] = None
     tier1_score: Optional[float] = None
     tier1_llr: Optional[float] = None
     tier1_calibrated: bool = False
@@ -346,6 +365,8 @@ class ShadowObserver:
         cscf_risk: Optional[FusedRisk] = None,
         changepoint_posterior: Optional[float] = None,
         cell: Optional[str] = None,
+        passport_rho: Optional[float] = None,
+        passport_out_of_support: Optional[bool] = None,
     ) -> Optional[ShadowWindowRecord]:
         """Feed one hop of audio; return a record when a window completes.
 
@@ -366,12 +387,24 @@ class ShadowObserver:
         ``cell`` is the window's channel cell (ADR-025):
         when None, the configured default cell is used.
         The cell is recorded on the window and used by a
-        fitted calibrator; it is a configured label, never
-        estimated from audio here.
+        fitted calibrator; it is a configured label, or
+        an estimate the caller (ADR-026, the pipeline)
+        supplies. ``passport_rho`` and
+        ``passport_out_of_support`` are the Channel
+        Passport evidence for the window when the caller
+        runs a passport (ADR-026); both are recorded
+        only, and a rho outside [0, 1] is refused.
         """
         window_cell = (
             _validate_cell(cell) if cell is not None else self.config.default_cell
         )
+        if passport_rho is not None:
+            rho = float(passport_rho)
+            if not math.isfinite(rho) or not 0.0 <= rho <= 1.0:
+                raise ValueError("passport_rho must be in [0, 1]")
+            passport_rho = rho
+        if passport_out_of_support is not None:
+            passport_out_of_support = bool(passport_out_of_support)
         if cscf_risk is not None:
             self._last_cscf = cscf_risk
         if changepoint_alarm:
@@ -414,6 +447,8 @@ class ShadowObserver:
             cscf_risk_score=float(cscf.risk_score) if cscf is not None else None,
             cscf_tier=str(cscf.tier) if cscf is not None else None,
             cell=window_cell,
+            passport_rho=passport_rho,
+            passport_out_of_support=passport_out_of_support,
             decision_monotonic_sec=time.monotonic(),
             changepoint_posterior=decision.changepoint_posterior,
             changepoint_source=decision.changepoint_source,
