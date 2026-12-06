@@ -4,9 +4,10 @@ Exact ITU-T G.711 mu-law and A-law decode tables, shared by the
 provider adapters: Twilio sends mu-law, Asterisk External Media
 sends mu-law or A-law, and the Telnyx adapter (PLANNED) will reuse
 this module when its turn comes. Both tables decode to float32 mono
-PCM in [-1, 1]. No encoder lives here: tests encode by nearest
-match over the decode table, which is correct by construction
-against the table itself.
+PCM in [-1, 1]. One encoder lives here, ``mulaw_encode``, for the
+load harness (scripts/load_test_telnyx.py), which has to speak the
+wire codec the way a carrier does; adapter tests still encode by
+nearest match over the decode table.
 """
 
 from __future__ import annotations
@@ -74,3 +75,28 @@ def alaw_decode(raw: bytes) -> np.ndarray:
     if not raw:
         return np.empty(0, dtype=np.float32)
     return _ALAW_TABLE[np.frombuffer(raw, dtype=np.uint8)].copy()
+
+
+_MULAW_BIAS = 0x84
+_MULAW_CLIP = 32635
+
+
+def mulaw_encode(samples: np.ndarray) -> bytes:
+    """Encode float PCM in [-1, 1] to G.711 mu-law bytes (ITU-T G.711).
+
+    The standard segment encoder: bias 0x84, clip at 32635, invert the
+    byte. Decoding the result with ``mulaw_decode`` reproduces the
+    input to within one quantization step of its segment.
+    """
+    x = np.asarray(samples, dtype=np.float64).reshape(-1)
+    if x.size == 0:
+        return b""
+    pcm = np.clip(np.round(x * 32768.0), -32768, 32767).astype(np.int32)
+    sign = np.where(pcm < 0, 0x80, 0x00)
+    mag = np.minimum(np.abs(pcm), _MULAW_CLIP) + _MULAW_BIAS
+    # Segment (exponent) is the position of the highest set bit above
+    # bit 7: 0 for mag < 256, 7 for mag >= 16384.
+    exponent = np.clip(np.floor(np.log2(np.maximum(mag, 1))).astype(np.int32) - 7, 0, 7)
+    mantissa = (mag >> (exponent + 3)) & 0x0F
+    byte = (~(sign | (exponent << 4) | mantissa)) & 0xFF
+    return byte.astype(np.uint8).tobytes()

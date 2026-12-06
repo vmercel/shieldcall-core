@@ -3,6 +3,10 @@
 A load balancer pins a call_id to one worker (affinity). This object
 is that worker. It never hairpins RTP. It never shares a pipeline
 across two call_ids.
+
+With ``shards > 0`` (ADR-028) the worker keeps sessions, agents and
+admission here but places each call's pipeline on one of N shard
+processes, so calls are scored on all cores instead of one.
 """
 
 from __future__ import annotations
@@ -33,9 +37,12 @@ class SidecarRuntime:
         pipeline_config: Optional[PipelineConfig] = None,
         asr: Optional[ASRBridge] = None,
         ewma_alpha: float = 0.2,
+        shards: int = 0,
     ):
         if max_calls < 1:
             raise ValueError("max_calls must be >= 1")
+        if shards < 0:
+            raise ValueError("shards must be >= 0")
         self.max_calls = max_calls
         self.slo = slo or SLO()
         self.pipeline_config = pipeline_config or PipelineConfig()
@@ -49,6 +56,32 @@ class SidecarRuntime:
             fail_threshold=self.slo.asr_fail_threshold,
             reset_after_sec=self.slo.asr_reset_sec,
         )
+        self._pool = None
+        if shards:
+            from .shards import ShardPool
+
+            self._pool = ShardPool(
+                shards,
+                self.pipeline_config,
+                breaker_fail_threshold=self.slo.asr_fail_threshold,
+                breaker_reset_sec=self.slo.asr_reset_sec,
+            )
+
+    @property
+    def sharded(self) -> bool:
+        """True when call pipelines live on shard processes (ADR-028).
+        Callers on an event loop must then push audio from a worker
+        thread, since a push waits on another process."""
+        return self._pool is not None
+
+    @property
+    def shard_pool(self):
+        return self._pool
+
+    def shutdown(self) -> None:
+        """Stop the shard processes, if any. Idempotent."""
+        if self._pool is not None:
+            self._pool.close()
 
     def open_call(self, call_id: str, *, hard_reject: bool = False) -> CallSession:
         with self._lock:
@@ -59,18 +92,22 @@ class SidecarRuntime:
                 self._shed_total += 1
                 if hard_reject:
                     raise ShedError(f"at capacity ({self.max_calls}); fail-open")
-                # Shed session: same API, zero compute, MONITOR-only.
-                shed = CallSession(
-                    call_id=call_id,
-                    pipeline=ShieldCallPipeline(self.pipeline_config, asr=self._asr),
-                    agent=DefenseAgent(),
-                    breaker=self.breaker,
-                    shed=True,
-                )
-                self._sessions[call_id] = shed
-                return shed
-            inner = self._asr or PassthroughASR()
-            pipe = ShieldCallPipeline(self.pipeline_config, asr=GatedASR(inner, self.breaker))
+                return self._shed_session(call_id)
+            if self._pool is not None:
+                from .shards import ShardError
+
+                try:
+                    pipe = self._pool.open(call_id)
+                except ShardError:
+                    # No shard can take the call: shed it (fail-open),
+                    # never block the telephone path.
+                    self._shed_total += 1
+                    if hard_reject:
+                        raise ShedError("no shard available; fail-open")
+                    return self._shed_session(call_id)
+            else:
+                inner = self._asr or PassthroughASR()
+                pipe = ShieldCallPipeline(self.pipeline_config, asr=GatedASR(inner, self.breaker))
             sess = CallSession(
                 call_id=call_id,
                 pipeline=pipe,
@@ -79,6 +116,18 @@ class SidecarRuntime:
             )
             self._sessions[call_id] = sess
             return sess
+
+    def _shed_session(self, call_id: str) -> CallSession:
+        # Shed session: same API, zero compute, MONITOR-only.
+        shed = CallSession(
+            call_id=call_id,
+            pipeline=ShieldCallPipeline(self.pipeline_config, asr=self._asr),
+            agent=DefenseAgent(),
+            breaker=self.breaker,
+            shed=True,
+        )
+        self._sessions[call_id] = shed
+        return shed
 
     def get_call(self, call_id: str) -> Optional[CallSession]:
         with self._lock:
@@ -93,7 +142,10 @@ class SidecarRuntime:
             sess = self._sessions.pop(call_id, None)
             if sess is None:
                 return []
-            return sess.close()
+            trace = sess.close()
+        if self._pool is not None and not sess.shed:
+            self._pool.release(call_id)
+        return trace
 
     def observe_frame_ms(self, ms: float) -> None:
         if self._ms_ewma <= 0:

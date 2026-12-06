@@ -9,13 +9,43 @@ Produces a fixed 64-D embedding per frame that combines:
 
 from __future__ import annotations
 
+from typing import Tuple
+
 import numpy as np
 from scipy import signal
-from scipy.stats import kurtosis, skew
 
 from .residual import extract_residual_fingerprint
 
 FEATURE_DIM = 64
+
+
+def skew_kurtosis(a: np.ndarray) -> Tuple[float, float]:
+    """``(scipy.stats.skew(a), scipy.stats.kurtosis(a))`` for a 1-D array.
+
+    Same definitions (biased, Fisher kurtosis), same arithmetic in the
+    input dtype, and the same zero-variance rule (nan when the second
+    moment is below (eps * mean)^2), so results match scipy bit for
+    bit (tests/test_fast_moments.py). It exists because scipy's
+    array-API and nan-policy wrappers cost about 0.7 ms per call on a
+    40-sample frame, which was 40 percent of the per-call CPU in the
+    live sidecar (ADR-028).
+    """
+    a = np.asarray(a)
+    if a.dtype.kind != "f":
+        a = a.astype(np.float64)
+    a = a.reshape(-1)
+    mean = np.mean(a, axis=0, keepdims=True)
+    d = a - mean
+    # 0-d arrays, not numpy scalars: scalar ** 1.5 rounds differently
+    # in float32, and scipy works on 0-d arrays.
+    m2 = np.mean(d ** np.asarray(2, dtype=a.dtype), axis=0, keepdims=True).reshape(())
+    m3 = np.mean(d ** np.asarray(3, dtype=a.dtype), axis=0, keepdims=True).reshape(())
+    m4 = np.mean(d ** np.asarray(4, dtype=a.dtype), axis=0, keepdims=True).reshape(())
+    with np.errstate(all="ignore"):
+        zero = m2 <= (np.finfo(m2.dtype).eps * mean.reshape(())) ** 2
+        sk = np.where(zero, np.nan, m3 / m2**1.5)
+        ku = np.where(zero, np.nan, m4 / m2**2.0) - 3
+    return float(sk), float(ku)
 
 
 def extract_frame_features(frame: np.ndarray, sr: int = 8000) -> np.ndarray:
@@ -51,8 +81,7 @@ def extract_frame_features(frame: np.ndarray, sr: int = 8000) -> np.ndarray:
     hf_ratio = float(np.sum(mag[mid:]) / (np.sum(mag) + 1e-8))
     zcr = float(np.mean(np.abs(np.diff(np.sign(xp)))))
     energy = float(np.sqrt(np.mean(xp ** 2)))
-    sk = float(skew(xp))
-    ku = float(kurtosis(xp))
+    sk, ku = skew_kurtosis(xp)
 
     # Autocorrelation peak (periodicity)
     if n > 64:
@@ -149,8 +178,7 @@ def extract_frame_features(frame: np.ndarray, sr: int = 8000) -> np.ndarray:
     higher[12] = float(np.mean(np.abs(np.diff(log_mag))))
     if len(log_mag) > 3 and float(np.std(log_mag)) > 1e-6:
         with np.errstate(all="ignore"):
-            higher[13] = float(skew(log_mag))
-            higher[14] = float(kurtosis(log_mag))
+            higher[13], higher[14] = skew_kurtosis(log_mag)
             if not np.isfinite(higher[13]):
                 higher[13] = 0.0
             if not np.isfinite(higher[14]):
