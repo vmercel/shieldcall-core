@@ -8,8 +8,9 @@ worker processes, and two exact speedups on the per-frame path.
 Every number below comes from runs of
 `scripts/load_test_telnyx.py` on one 4 vCPU host (Intel Xeon
 2.30 GHz, Python 3.13) with the client on the same host. Nothing
-here changes a score: the speedups are bit-for-bit equal to the code
-they replace, and a sharded call scores exactly what an in-process
+here changes a decision: the speedups equal the code they replace to
+rounding (bit for bit on scipy 1.18, a few units in the last place
+on scipy 1.15), and a sharded call scores exactly what an in-process
 call scores (tests below). Defaults are unchanged: with neither
 setting, the sidecar runs as before.
 
@@ -72,8 +73,10 @@ phone pace, and the call cap was hard-coded to 8.
    of its CPU in scipy's array-API and nan-policy wrappers around
    `skew` and `kurtosis` on 40-sample frames.
    `acoustic.features.skew_kurtosis` computes the same moments in the
-   input dtype with the same zero-variance rule and matches scipy bit
-   for bit (tests/test_fast_moments.py). The 300 to 3400 Hz band-pass
+   input dtype with the same zero-variance rule. It matches scipy 1.18
+   bit for bit and scipy 1.15 to a few units in the last place, which
+   is how far those two scipy versions differ from each other
+   (tests/test_fast_moments.py). The 300 to 3400 Hz band-pass
    was also redesigned on every push; it is now designed once per
    rate (`audio.preprocessor._telephone_band`).
 
@@ -158,9 +161,10 @@ before setting either; these are one host's numbers.
   sheds; env settings refuse bad values; `SHIELDCALL_MAX_CALLS` sheds
   the next call; the Telnyx route streams end to end through shards
   and releases the shard on close; mu-law encoder round trip.
-- `tests/test_fast_moments.py` (12): bit-for-bit equality with
+- `tests/test_fast_moments.py` (12): equality to rounding with
   `scipy.stats.skew` and `kurtosis` for float32 and float64 at frame
-  and spectrum sizes, and nan on constant input.
+  and spectrum sizes, and nan on constant input; passes on scipy
+  1.15.3 and 1.18.
 - Full suite: 929 passed.
 - Load runs: `python scripts/load_test_telnyx.py --label single`,
   `--shards 4 --label sharded`, and the same after the speedups

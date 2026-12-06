@@ -31,8 +31,9 @@ steady state; `docs/results/load_telnyx_*.json`):
 - After: 4 calls keep pace (p99 13.2 ms). 8 calls: median 7.6 ms,
   p99 22.0 ms, 1.5% past 20 ms. 12 calls fall behind (CPU bound).
 - Per-call CPU: about 0.44 cores before, 0.29 after.
-- Scores unchanged: speedups are bit-for-bit equal to scipy; a
-  sharded call scores identically to an in-process call (tests).
+- Scores unchanged: the speedups equal scipy to rounding (bit for
+  bit on scipy 1.18); a sharded call scores identically to an
+  in-process call (tests).
 
 **Does not show.** Anything about detection accuracy. Behaviour with
 live ASR or a Tier 1 SSL model on the live path (both would raise

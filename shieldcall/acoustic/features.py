@@ -24,8 +24,10 @@ def skew_kurtosis(a: np.ndarray) -> Tuple[float, float]:
 
     Same definitions (biased, Fisher kurtosis), same arithmetic in the
     input dtype, and the same zero-variance rule (nan when the second
-    moment is below (eps * mean)^2), so results match scipy bit for
-    bit (tests/test_fast_moments.py). It exists because scipy's
+    moment is below (eps * mean)^2). Results match scipy 1.18 bit for
+    bit and older scipy to a few units in the last place, the size of
+    scipy's own change between versions (tests/test_fast_moments.py).
+    It exists because scipy's
     array-API and nan-policy wrappers cost about 0.7 ms per call on a
     40-sample frame, which was 40 percent of the per-call CPU in the
     live sidecar (ADR-028).
