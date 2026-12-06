@@ -9,6 +9,7 @@ import numpy as np
 
 from ..agent.agent import Decision, DefenseAgent
 from ..agent.hypotheses import Action
+from ..ingest.frame import MediaFrame
 from ..pipeline import PipelineConfig, PipelineEvent, ShieldCallPipeline
 from .breaker import CircuitBreaker
 
@@ -60,6 +61,44 @@ class CallSession:
                 self._trace.append(decision)
             events.append(SessionEvent(ev, decision, shed=False, asr_bypassed=asr_bypassed))
         return events
+
+    def push_frames(self, frames: List[MediaFrame]) -> List[SessionEvent]:
+        """Push one ingest batch, noting its envelope first (ADR-027).
+
+        The Channel Passport needs the declared codec and
+        rate before the audio they describe, so the first
+        frame in the batch carrying a known codec or rate
+        is noted through ``note_channel_envelope`` (known
+        parts only; an empty codec or a zero rate means
+        unknown, never a guess) and the concatenated
+        samples are then pushed at the first frame's
+        sample rate. No track filtering is added: the
+        caller supplies the scored leg, as with
+        ``push_audio``. The ``discontinuous`` flags and
+        any packet-gap counts are not consumed here;
+        loss stays unobserved on serve calls until
+        per-adapter packet accounting lands (ADR-027
+        follow-up). An empty batch is a no-op. Closed
+        and shed behaviour match ``push_audio`` exactly,
+        and the envelope is not noted for either.
+        """
+        if self.closed:
+            raise RuntimeError(f"session {self.call_id} is closed")
+        if self.shed:
+            return [SessionEvent(None, None, shed=True, asr_bypassed=True)]
+        if not frames:
+            return []
+        for frame in frames:
+            codec = frame.source_codec or ""
+            rate = int(frame.source_rate) if frame.source_rate else 0
+            if codec or rate:
+                self.pipeline.note_channel_envelope(
+                    declared_codec=codec or None,
+                    declared_rate=rate or None,
+                )
+                break
+        samples = np.concatenate([f.samples for f in frames])
+        return self.push_audio(samples, int(frames[0].sample_rate) or 8000)
 
     def push_transcript(self, text: str, timestamp_sec: float) -> None:
         if self.closed or self.shed:

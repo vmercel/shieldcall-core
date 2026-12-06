@@ -352,6 +352,8 @@ class TwilioMediaStream:
                     sample_rate=SAMPLE_RATE,
                     discontinuous=discontinuous and first,
                     source="twilio",
+                    source_codec="PCMU",
+                    source_rate=SAMPLE_RATE,
                 )
             )
             state.frames += 1

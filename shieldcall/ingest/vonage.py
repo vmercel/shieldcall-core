@@ -303,6 +303,8 @@ class VonageMediaStream:
                     sample_rate=SAMPLE_RATE,
                     discontinuous=self._gap_before_next_frame and first,
                     source="vonage",
+                    source_codec="L16",
+                    source_rate=SAMPLE_RATE,
                 )
             )
             self._frames += 1

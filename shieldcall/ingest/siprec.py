@@ -467,6 +467,8 @@ class SiprecRtpStream(RtpStream):
             source="siprec",
             ssrc_change="repin",
             error_cls=SiprecError,
+            source_codec=codec,
+            source_rate=8000,
         )
         self.label = label
         self.stream_id = stream_id

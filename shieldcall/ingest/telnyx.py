@@ -466,6 +466,8 @@ class TelnyxMediaStream:
                     sample_rate=SAMPLE_RATE,
                     discontinuous=discontinuous and first,
                     source="telnyx",
+                    source_codec=self.encoding or "",
+                    source_rate=SAMPLE_RATE,
                 )
             )
             state.frames += 1

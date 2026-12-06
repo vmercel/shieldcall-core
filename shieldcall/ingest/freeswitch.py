@@ -301,6 +301,10 @@ class FreeSwitchMediaStream:
                     sample_rate=SAMPLE_RATE,
                     discontinuous=False,
                     source="freeswitch",
+                    # No codec is ever declared on this wire:
+                    # only the metadata sample rate is known.
+                    source_codec="",
+                    source_rate=self.sample_rate or 0,
                 )
             )
             self._frames += 1

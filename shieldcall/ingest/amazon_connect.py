@@ -657,6 +657,12 @@ class AmazonConnectStream:
                     sample_rate=SAMPLE_RATE,
                     discontinuous=state.pending_gap and drained == 0,
                     source="amazon_connect",
+                    # The payload format is pinned by the
+                    # fragment MimeType tag (audio/L16 at
+                    # 8 kHz); before any fragment is read
+                    # there is no declared format.
+                    source_codec="L16" if self.mime_type is not None else "",
+                    source_rate=SAMPLE_RATE if self.mime_type is not None else 0,
                 )
             )
             state.seq += 1

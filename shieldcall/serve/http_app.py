@@ -855,9 +855,8 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                     await ws.close(code=4400, reason=str(exc)[:120])
                     return
                 if frames:
-                    samples = np.concatenate([f.samples for f in frames])
                     t0 = time.perf_counter()
-                    events = sess.push_audio(samples, 8000)
+                    events = sess.push_frames(frames)
                     rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
                     await ws.send_json(_last_event_dict(sess, events))
                 if stream.is_stopped:
@@ -945,9 +944,8 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                     await ws.close(code=4400, reason=str(exc)[:120])
                     return
                 if frames:
-                    samples = np.concatenate([f.samples for f in frames])
                     t0 = time.perf_counter()
-                    events = sess.push_audio(samples, 8000)
+                    events = sess.push_frames(frames)
                     rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
                     await ws.send_json(_last_event_dict(sess, events))
                 if stream.is_stopped:
@@ -1058,9 +1056,8 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                     await ws.close(code=4400, reason=str(exc)[:120])
                     return
                 if frames:
-                    samples = np.concatenate([f.samples for f in frames])
                     t0 = time.perf_counter()
-                    events = sess.push_audio(samples, 8000)
+                    events = sess.push_frames(frames)
                     rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
                     await ws.send_json(_last_event_dict(sess, events))
         except WebSocketDisconnect:
@@ -1150,9 +1147,8 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
         outbound = len(frames) - len(inbound)
         events = None
         if inbound:
-            samples = np.concatenate([f.samples for f in inbound])
             t0 = time.perf_counter()
-            events = sess.push_audio(samples, 8000)
+            events = sess.push_frames(inbound)
             rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
         result = _last_event_dict(sess, events)
         result["frames"] = len(inbound)
@@ -1253,9 +1249,8 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                     await ws.close(code=4400, reason=str(exc)[:120])
                     return
                 if frames:
-                    samples = np.concatenate([f.samples for f in frames])
                     t0 = time.perf_counter()
-                    sess.push_audio(samples, 8000)
+                    sess.push_frames(frames)
                     rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
         except WebSocketDisconnect:
             pass
@@ -1344,9 +1339,8 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                     await ws.close(code=4400, reason=str(exc)[:120])
                     return
                 if frames:
-                    samples = np.concatenate([f.samples for f in frames])
                     t0 = time.perf_counter()
-                    events = sess.push_audio(samples, 8000)
+                    events = sess.push_frames(frames)
                     rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
                     await ws.send_json(_last_event_dict(sess, events))
                 if stream.is_finished:

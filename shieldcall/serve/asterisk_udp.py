@@ -6,10 +6,10 @@ asyncio DatagramProtocol: one `AsteriskUdpListener` binds one UDP
 port per call, feeds each datagram to its `AsteriskRtpStream`, and
 hands the resulting frames to an `on_frames` callback.
 `attach_asterisk_listener` wires that callback to a SidecarRuntime
-session exactly like the Twilio websocket route (concatenate
-frames, `sess.push_audio(samples, 8000)`), and refuses to start
-when the call does not already exist (P2-6b: no implicit call
-creation).
+session exactly like the Twilio websocket route (`sess.push_frames`,
+which notes the frame envelope before pushing the audio), and
+refuses to start when the call does not already exist (P2-6b: no
+implicit call creation).
 
 RTP has no authentication, and this module says so plainly. Anyone
 who can reach the UDP port can inject audio, and a datagram carries
@@ -34,8 +34,6 @@ import asyncio
 import logging
 import time
 from typing import Callable, Dict, List, Optional, Tuple
-
-import numpy as np
 
 from ..ingest.asterisk import AsteriskError, AsteriskRtpStream
 from ..ingest.frame import MediaFrame
@@ -186,9 +184,8 @@ async def attach_asterisk_listener(
         live = rt.get_call(call_id)
         if live is None:
             return
-        samples = np.concatenate([f.samples for f in frames])
         t0 = time.perf_counter()
-        live.push_audio(samples, 8000)
+        live.push_frames(frames)
         rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
 
     listener = AsteriskUdpListener(

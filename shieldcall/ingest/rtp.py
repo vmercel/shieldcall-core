@@ -143,6 +143,11 @@ class RtpStream:
     - error_cls: the exception type raised for protocol
       violations, so each adapter keeps its own error class
       (AsteriskError, SiprecError) while sharing the machine.
+    - source_codec: codec name as negotiated, recorded on
+      every frame for the Channel Passport (ADR-027); ""
+      when the caller did not negotiate one.
+    - source_rate: sample rate as negotiated, in Hz; 0 when
+      unknown. The decoded sample_rate stays 8000.
     """
 
     def __init__(
@@ -155,6 +160,8 @@ class RtpStream:
         source: str,
         ssrc_change: str = "error",
         error_cls: type = RtpError,
+        source_codec: str = "",
+        source_rate: int = 0,
     ):
         if not call_id:
             raise error_cls("call_id is required")
@@ -166,6 +173,8 @@ class RtpStream:
         self.payload_type = payload_type
         self._decode = decode
         self.source = source
+        self.source_codec = source_codec
+        self.source_rate = source_rate
         self.ssrc_change = ssrc_change
         self._error_cls = error_cls
         self.started = False
@@ -358,6 +367,8 @@ class RtpStream:
                     sample_rate=SAMPLE_RATE,
                     discontinuous=discontinuous and first,
                     source=self.source,
+                    source_codec=self.source_codec,
+                    source_rate=self.source_rate,
                 )
             )
             self._frames += 1

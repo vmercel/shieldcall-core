@@ -8,8 +8,8 @@ metadata) and RTP media over UDP (one port per stream label).
 `SiprecRtpListener` on an allocated UDP port, feeding the
 recording session's `handle_rtp`. `attach_siprec_listener`
 wires frames into a SidecarRuntime session exactly like the
-Twilio and Asterisk paths (concatenate frames, `push_audio`
-at 8 kHz).
+Twilio and Asterisk paths (`sess.push_frames`, which notes
+the frame envelope before pushing the audio at 8 kHz).
 
 SIP Digest authentication (RFC 3261 §22) is NOT implemented in
 this slice, and RTP carries no credential, so the controls are
@@ -35,8 +35,6 @@ import asyncio
 import logging
 import time
 from typing import Callable, Dict, List, Optional, Set, Tuple
-
-import numpy as np
 
 from ..ingest.siprec import (
     SiprecError,
@@ -375,9 +373,8 @@ async def attach_siprec_listener(
         live = rt.get_call(call_id)
         if live is None:
             return
-        samples = np.concatenate([f.samples for f in frames])
         t0 = time.perf_counter()
-        live.push_audio(samples, 8000)
+        live.push_frames(frames)
         rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
 
     def _started(session: SiprecRecordingSession) -> None:

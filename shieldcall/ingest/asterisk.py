@@ -104,5 +104,7 @@ class AsteriskRtpStream(RtpStream):
             source="asterisk",
             ssrc_change="error",
             error_cls=AsteriskError,
+            source_codec="PCMU" if format == "ulaw" else "PCMA",
+            source_rate=SAMPLE_RATE,
         )
         self.format = format
