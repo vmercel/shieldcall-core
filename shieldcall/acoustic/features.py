@@ -50,7 +50,7 @@ def skew_kurtosis(a: np.ndarray) -> Tuple[float, float]:
     return float(sk), float(ku)
 
 
-def extract_frame_features(frame: np.ndarray, sr: int = 8000) -> np.ndarray:
+def extract_frame_features(frame: np.ndarray, sr: int = 8000, fingerprint=None) -> np.ndarray:
     """
     Extract a 64-D float32 feature vector from one short frame.
 
@@ -58,6 +58,10 @@ def extract_frame_features(frame: np.ndarray, sr: int = 8000) -> np.ndarray:
     Dimensions 16-31: STRF residual fingerprint (padded)
     Dimensions 32-47: cepstral / MFCC-lite under telephone band
     Dimensions 48-63: higher-order / modulation / reserved for aggregation
+
+    ``fingerprint``: the residual fingerprint of this same frame, if the
+    caller already computed it (the scorer does, for its STRF cue), so it
+    is not computed twice. Identical result either way.
     """
     x = frame.astype(np.float32)
     n = len(x)
@@ -121,7 +125,7 @@ def extract_frame_features(frame: np.ndarray, sr: int = 8000) -> np.ndarray:
     )
 
     # STRF residual fingerprint
-    fp = extract_residual_fingerprint(x, sr)
+    fp = fingerprint if fingerprint is not None else extract_residual_fingerprint(x, sr)
     strf = fp.vector
     if len(strf) < 16:
         strf = np.pad(strf, (0, 16 - len(strf)))

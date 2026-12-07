@@ -334,6 +334,35 @@ def shards_from_env() -> int:
     return _env_int("SHIELDCALL_SHARDS", 0, 0)
 
 
+def cascade_settings_from_env() -> Dict[str, Any]:
+    """Experimental Tier 0 cascade (ROADMAP D.1). Off unless
+    SHIELDCALL_ACOUSTIC_CASCADE=1. SHIELDCALL_CASCADE_WAKE_PROB and
+    SHIELDCALL_CASCADE_PROBE_EVERY override the wake threshold and the
+    probe stride; bad values refuse to boot."""
+    raw = os.environ.get("SHIELDCALL_ACOUSTIC_CASCADE", "").strip().lower()
+    if raw in {"", "0", "false", "no", "off"}:
+        return {}
+    if raw not in {"1", "true", "yes", "on"}:
+        raise RuntimeError(f"SHIELDCALL_ACOUSTIC_CASCADE={raw!r} is not 0 or 1")
+    out: Dict[str, Any] = {"acoustic_cascade": True}
+    out["cascade_probe_every"] = _env_int("SHIELDCALL_CASCADE_PROBE_EVERY", 4, 1)
+    wake = os.environ.get("SHIELDCALL_CASCADE_WAKE_PROB", "").strip()
+    if wake:
+        try:
+            value = float(wake)
+        except ValueError as exc:
+            raise RuntimeError(f"SHIELDCALL_CASCADE_WAKE_PROB={wake!r} is not a number") from exc
+        if not 0.0 <= value <= 1.0:
+            raise RuntimeError(f"SHIELDCALL_CASCADE_WAKE_PROB={value} is outside [0, 1]")
+        out["cascade_wake_prob"] = value
+    cusum = os.environ.get("SHIELDCALL_CASCADE_WAKE_ON_CUSUM", "").strip().lower()
+    if cusum:
+        if cusum not in {"0", "1", "true", "false"}:
+            raise RuntimeError(f"SHIELDCALL_CASCADE_WAKE_ON_CUSUM={cusum!r} is not 0 or 1")
+        out["cascade_wake_on_cusum"] = cusum in {"1", "true"}
+    return out
+
+
 def _enforce_new_call_quota(qstore, token_id: str, limit: int) -> None:
     """429 when the per-token new-call budget is spent, or when the quota
     store is unreachable. A dead store freezes new-call opens; the
@@ -486,7 +515,9 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                 "SHIELDCALL_SIDECAR_TOKEN, or SHIELDCALL_APP_JWT_JWKS_URL "
                 "for app-user JWTs). Refusing to serve unauthenticated."
             )
-    cfg = PipelineConfig(channel=None, use_conformal=True, fuse_every_n_frames=5)
+    cfg = PipelineConfig(
+        channel=None, use_conformal=True, fuse_every_n_frames=5, **cascade_settings_from_env()
+    )
     rt = runtime or SidecarRuntime(
         max_calls=max_calls_from_env(),
         pipeline_config=cfg,

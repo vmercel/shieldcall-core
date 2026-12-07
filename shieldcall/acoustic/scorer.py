@@ -142,7 +142,7 @@ class PrototypeMemory:
         return float(np.clip(min(d_h, d_s) / 2.5, 0.0, 1.0))
 
 
-def _strf_heuristic_synth_prob(frame: np.ndarray, sr: int) -> float:
+def _strf_heuristic_synth_prob(frame: np.ndarray, sr: int, fp=None) -> float:
     """
     Physics-informed synthetic probability from residual fingerprint.
 
@@ -155,7 +155,8 @@ def _strf_heuristic_synth_prob(frame: np.ndarray, sr: int) -> float:
     noise (breath, frication)  -  not a synthetic cue. Early versions inverted
     this and scored humans as synthetic.
     """
-    fp = extract_residual_fingerprint(frame, sr)
+    if fp is None:
+        fp = extract_residual_fingerprint(frame, sr)
     f0_norm = float(fp.vector[7]) if len(fp.vector) > 7 else 0.0  # f0/400
     voiced = f0_norm > 0.05
 
@@ -215,7 +216,15 @@ class AcousticDeepfakeScorer:
         self._history.clear()
 
     def score_frame(self, frame: Frame) -> AcousticScore:
-        feats = extract_frame_features(frame.samples, frame.sample_rate)
+        # One residual fingerprint per frame, shared by the 64-D feature
+        # vector and the STRF cue (it used to be computed twice).
+        x32 = np.asarray(frame.samples).astype(np.float32)
+        fp = (
+            extract_residual_fingerprint(x32, frame.sample_rate)
+            if len(x32) >= 16
+            else None
+        )
+        feats = extract_frame_features(frame.samples, frame.sample_rate, fingerprint=fp)
         self._history.append(feats)
 
         if not frame.is_speech:
@@ -232,7 +241,7 @@ class AcousticDeepfakeScorer:
             )
 
         agg = aggregate_temporal(list(self._history))
-        residual_cue = _strf_heuristic_synth_prob(frame.samples, frame.sample_rate)
+        residual_cue = _strf_heuristic_synth_prob(frame.samples, frame.sample_rate, fp=fp)
         prototype_cue = self.memory.score(agg)
         gap = self.memory.coverage_gap(agg)
 

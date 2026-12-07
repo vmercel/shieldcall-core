@@ -105,7 +105,9 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def start_server(port: int, shards: int, max_calls: int, tmp: str, log_path: Path) -> subprocess.Popen:
+def start_server(
+    port: int, shards: int, max_calls: int, tmp: str, log_path: Path, extra_env: Optional[Dict[str, str]] = None
+) -> subprocess.Popen:
     env = dict(os.environ)
     env.update(
         {
@@ -119,6 +121,7 @@ def start_server(port: int, shards: int, max_calls: int, tmp: str, log_path: Pat
         }
     )
     env.pop("SHIELDCALL_ASR_PROVIDER", None)  # no network ASR in a load run
+    env.update(extra_env or {})
     cmd = [
         sys.executable,
         "-m",
@@ -377,6 +380,12 @@ def main() -> None:
     ap.add_argument("--shards", type=int, default=0, help="SHIELDCALL_SHARDS (0 = in-process)")
     ap.add_argument("--max-calls", type=int, default=64)
     ap.add_argument("--label", default=None)
+    ap.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        help="extra NAME=VALUE for the sidecar, e.g. SHIELDCALL_ACOUSTIC_CASCADE=1 (repeatable)",
+    )
     ap.add_argument("--out", default=None)
     ap.add_argument(
         "--skip-after-median-ms",
@@ -393,7 +402,8 @@ def main() -> None:
     label = args.label or ("sharded" if args.shards else "single")
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
-        proc = start_server(port, args.shards, args.max_calls, tmp, Path(tmp) / "sidecar.log")
+        extra_env = dict(item.split("=", 1) for item in args.env)
+        proc = start_server(port, args.shards, args.max_calls, tmp, Path(tmp) / "sidecar.log", extra_env)
         try:
             rows = []
             saturated_at = None
@@ -435,6 +445,7 @@ def main() -> None:
         "settings": {
             "shards": args.shards,
             "max_calls": args.max_calls,
+            "extra_env": args.env,
             "seconds_per_call": args.seconds,
             "packet_ms": PACKET_MS,
             "encoding": "PCMU",

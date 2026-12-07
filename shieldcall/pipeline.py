@@ -8,7 +8,7 @@ or mobile FFI later.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Iterator, List, Optional, Tuple
 
 import numpy as np
@@ -88,6 +88,36 @@ class PipelineConfig:
     # call and revert to them on reset.
     passport_declared_codec: Optional[str] = None
     passport_declared_rate: Optional[int] = None
+    # Tier 0 cascade (experimental, ROADMAP D.1). False scores
+    # every frame exactly as before. True screens speech by
+    # fully scoring one frame in every cascade_probe_every
+    # and holding that score between probes, skips feature
+    # extraction on non-speech frames, and wakes to full-rate
+    # scoring for cascade_hold_sec after the mean of the
+    # scored probabilities over the last
+    # cascade_wake_window_sec reaches cascade_wake_prob
+    # (one high frame is not enough), after a CUSUM alarm,
+    # while the
+    # language stream is at a requested-action stage
+    # (HARVEST, PAYMENT), and for the first
+    # cascade_warmup_sec of the call.
+    acoustic_cascade: bool = False
+    cascade_probe_every: int = 4
+    cascade_wake_prob: float = 0.45
+    cascade_hold_sec: float = 2.0
+    cascade_warmup_sec: float = 1.0
+    cascade_wake_window_sec: float = 0.5
+    cascade_wake_min_scores: int = 3
+    # Wake on a CUSUM alarm. The CUSUM reference is not fitted to
+    # benign traffic yet (ADR-016), so on real speech it alarms
+    # about once a second; False leaves wakes to the score and
+    # the language stage until it is.
+    cascade_wake_on_cusum: bool = True
+    # False keeps feature extraction on non-speech frames, so the
+    # scorer's history (and its prototype embedding) matches the
+    # always-on path; True skips it (cheaper, changes the history).
+    cascade_skip_silence: bool = True
+    cascade_wake_stages: Tuple[str, ...] = ("HARVEST", "PAYMENT")
 
 
 @dataclass
@@ -139,6 +169,7 @@ class ShieldCallPipeline:
         self.cusum = StreamingCUSUM()
         self.sapc = StageAlignedCoupling()
         self._last_risk: Optional[FusedRisk] = None
+        self._reset_cascade()
         # Channel Passport (ADR-026): one passport per
         # call, fed from the raw input in push_audio.
         # Created by _reset_passport so reset() rebuilds
@@ -359,8 +390,89 @@ class ShieldCallPipeline:
         self.sapc.reset()
         self._last_risk = None
         self._reset_passport()
+        self._reset_cascade()
         if self.shadow is not None:
             self.shadow.reset()
+
+    # -- Tier 0 cascade (experimental) ------------------------------------
+
+    def _reset_cascade(self) -> None:
+        self._casc_last: Optional[AcousticScore] = None
+        self._casc_awake_until = -1.0
+        self._casc_speech_frames = 0
+        self._casc_stage = "BENIGN"
+        self._casc_recent: List[Tuple[float, float]] = []
+        self._casc_stats = {
+            "frames": 0,
+            "speech_frames": 0,
+            "scored_frames": 0,
+            "held_frames": 0,
+            "wakes": 0,
+            "awake_frames": 0,
+        }
+
+    def cascade_stats(self) -> dict:
+        """Counters for the Tier 0 cascade: how many frames were fully
+        scored, held between probes, or skipped as non-speech."""
+        return dict(self._casc_stats)
+
+    def _wake(self, t: float) -> None:
+        if t >= self._casc_awake_until:
+            self._casc_stats["wakes"] += 1
+        self._casc_awake_until = max(self._casc_awake_until, t + self.config.cascade_hold_sec)
+
+    def _cascade_score(self, frame: Frame) -> Tuple[AcousticScore, bool]:
+        """One frame through the screener. Returns the score and
+        whether it was fully computed (only computed scores update
+        CUSUM and coverage; held scores feed fusion as the last
+        evidence, as a sticky speech score already does)."""
+        cfg = self.config
+        stats = self._casc_stats
+        stats["frames"] += 1
+        t = float(frame.timestamp_sec)
+        if not frame.is_speech and not cfg.cascade_skip_silence:
+            return self.acoustic.score_frame(frame), True
+        if not frame.is_speech:
+            # Non-speech never reaches feature extraction. The
+            # always-on scorer returns probability 0 here too.
+            return (
+                AcousticScore(
+                    timestamp_sec=t,
+                    frame_index=frame.frame_index,
+                    synthetic_prob=0.0,
+                    confidence=0.0,
+                    is_speech=False,
+                    features=np.zeros(0, dtype=np.float32),
+                ),
+                True,
+            )
+        stats["speech_frames"] += 1
+        self._casc_speech_frames += 1
+        awake = (
+            t < cfg.cascade_warmup_sec
+            or t < self._casc_awake_until
+            or self._casc_stage in cfg.cascade_wake_stages
+        )
+        probe = self._casc_speech_frames % max(1, cfg.cascade_probe_every) == 0
+        if awake:
+            stats["awake_frames"] += 1
+        if awake or probe or self._casc_last is None:
+            ac = self.acoustic.score_frame(frame)
+            stats["scored_frames"] += 1
+            recent = self._casc_recent
+            recent.append((t, float(ac.synthetic_prob)))
+            horizon = t - cfg.cascade_wake_window_sec
+            while recent and recent[0][0] < horizon:
+                recent.pop(0)
+            if len(recent) >= cfg.cascade_wake_min_scores and (
+                sum(p for _, p in recent) / len(recent) >= cfg.cascade_wake_prob
+            ):
+                self._wake(t)
+            self._casc_last = ac
+            return ac, True
+        stats["held_frames"] += 1
+        held = replace(self._casc_last, timestamp_sec=t, frame_index=frame.frame_index)
+        return held, False
 
     def push_audio(self, samples: np.ndarray, sample_rate: int) -> List[PipelineEvent]:
         events: List[PipelineEvent] = []
@@ -377,6 +489,7 @@ class ShieldCallPipeline:
         frag = self.asr.push_text(text, timestamp_sec)
         score = self.linguistic.update(frag.text, frag.timestamp_sec)
         self.fusion.update_linguistic(score)
+        self._casc_stage = str(score.discourse_stage)
         if self.shadow is not None:
             # No speaker is supplied on this path; far-end is
             # the safe default (ADR-018).
@@ -401,16 +514,21 @@ class ShieldCallPipeline:
         return risk
 
     def _process_frame(self, frame: Frame) -> PipelineEvent:
-        ac = self.acoustic.score_frame(frame)
+        if self.config.acoustic_cascade:
+            ac, computed = self._cascade_score(frame)
+        else:
+            ac, computed = self.acoustic.score_frame(frame), True
         self.fusion.update_acoustic(ac)
         alarm = False
-        if ac.is_speech:
+        if ac.is_speech and computed:
             cusum_alarm = self.cusum.update(ac.synthetic_prob, frame.timestamp_sec)
             if cusum_alarm is not None:
                 alarm = True
                 self.sapc.observe_alarm(cusum_alarm.timestamp_sec)
+                if self.config.acoustic_cascade and self.config.cascade_wake_on_cusum:
+                    self._wake(float(frame.timestamp_sec))
 
-        if ac.embedding is not None and ac.is_speech:
+        if ac.embedding is not None and ac.is_speech and computed:
             gap = self.acoustic.memory.coverage_gap(ac.embedding)
             self.coverage.observe_gap(gap)
 
@@ -421,6 +539,7 @@ class ShieldCallPipeline:
             li_score = self.linguistic.update(frag.text, frag.timestamp_sec)
             self.fusion.update_linguistic(li_score)
             self.sapc.observe_stage(li_score.discourse_stage, frag.timestamp_sec)
+            self._casc_stage = str(li_score.discourse_stage)
             if self.shadow is not None:
                 factorial = self.shadow.observe_turn(
                     frag.text, frag.timestamp_sec, frag.speaker, li_score.discourse_stage
