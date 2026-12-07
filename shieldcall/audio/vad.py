@@ -8,10 +8,19 @@ acoustic residual analysis and transcript alignment.
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from collections import deque
 
 import numpy as np
+
+
+@functools.lru_cache(maxsize=16)
+def hann(n: int) -> np.ndarray:
+    """``np.hanning(n)``, built once per length, read-only (same values)."""
+    w = np.hanning(n)
+    w.setflags(write=False)
+    return w
 
 
 @dataclass
@@ -47,14 +56,14 @@ class StreamingVAD:
         zcr = float(np.mean(np.abs(np.diff(np.sign(x + 1e-12)))))
 
         # Spectral flatness (noise ~1, tone/speech lower)
-        spec = np.abs(np.fft.rfft(x * np.hanning(len(x)))) + 1e-8
+        spec = np.abs(np.fft.rfft(x * hann(len(x)))) + 1e-8
         log_mean = float(np.mean(np.log(spec)))
         mean = float(np.mean(spec))
         flatness = float(np.exp(log_mean) / (mean + 1e-8))
 
         self._energy_hist.append(energy)
         if len(self._energy_hist) >= 10:
-            thr = float(np.percentile(list(self._energy_hist), self.energy_percentile))
+            thr = float(np.percentile(np.fromiter(self._energy_hist, dtype=float), self.energy_percentile))
             thr = max(thr * 1.5, 0.005)
         else:
             thr = 0.01

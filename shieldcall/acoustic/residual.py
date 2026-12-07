@@ -22,7 +22,9 @@ heavy pretrained models so the core stays deployable on-device / edge.
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 from scipy import signal
@@ -40,6 +42,39 @@ class ResidualFingerprint:
     vector: np.ndarray  # compact embedding used by the scorer
 
 
+@functools.lru_cache(maxsize=64)
+def hann(n: int) -> np.ndarray:
+    """``np.hanning(n)``, built once per length and read-only.
+
+    Every frame used to rebuild the same window several times; the
+    values are identical (ADR-028 follow-up, exact speedups)."""
+    w = np.hanning(n)
+    w.setflags(write=False)
+    return w
+
+
+@functools.lru_cache(maxsize=512)
+def _harmonic_basis(n: int, sr: int, f0: float, n_harm: int) -> Optional[np.ndarray]:
+    """Design matrix of cos/sin harmonics for ``_harmonic_model``.
+
+    It depends only on the frame length, rate, F0 and harmonic count,
+    and F0 comes from an integer lag, so the same few hundred matrices
+    recur; building each once gives identical values."""
+    t = np.arange(n) / sr
+    cols = []
+    for k in range(1, n_harm + 1):
+        freq = k * f0
+        if freq >= sr / 2:
+            break
+        cols.append(np.cos(2 * np.pi * freq * t))
+        cols.append(np.sin(2 * np.pi * freq * t))
+    if not cols:
+        return None
+    A = np.column_stack(cols)
+    A.setflags(write=False)
+    return A
+
+
 def _estimate_f0(x: np.ndarray, sr: int) -> float:
     """Autocorrelation F0 estimate in Hz; 0 if unvoiced / unclear."""
     n = len(x)
@@ -47,7 +82,7 @@ def _estimate_f0(x: np.ndarray, sr: int) -> float:
         return 0.0
     # Center, remove DC, window
     x = x - np.mean(x)
-    w = x * np.hanning(n)
+    w = x * hann(n)
     energy = float(np.mean(w ** 2))
     if energy < 1e-8:
         return 0.0
@@ -69,19 +104,11 @@ def _estimate_f0(x: np.ndarray, sr: int) -> float:
 def _harmonic_model(x: np.ndarray, sr: int, f0: float, n_harm: int = 8) -> np.ndarray:
     """Least-squares sum of cos/sin harmonics at f0..n*f0."""
     n = len(x)
-    t = np.arange(n) / sr
     if f0 < 60 or f0 > 400:
         return np.zeros(n, dtype=np.float64)
-    cols = []
-    for k in range(1, n_harm + 1):
-        freq = k * f0
-        if freq >= sr / 2:
-            break
-        cols.append(np.cos(2 * np.pi * freq * t))
-        cols.append(np.sin(2 * np.pi * freq * t))
-    if not cols:
+    A = _harmonic_basis(n, int(sr), float(f0), int(n_harm))
+    if A is None:
         return np.zeros(n, dtype=np.float64)
-    A = np.column_stack(cols)
     try:
         coef, *_ = np.linalg.lstsq(A, x.astype(np.float64), rcond=None)
         return (A @ coef).astype(np.float64)
@@ -107,7 +134,7 @@ def _grid_artifact_score(residual: np.ndarray, sr: int) -> float:
     """
     if len(residual) < 32:
         return 0.0
-    mag = np.abs(np.fft.rfft(residual * np.hanning(len(residual)))) + 1e-8
+    mag = np.abs(np.fft.rfft(residual * hann(len(residual)))) + 1e-8
     # Peak-to-median ratio in upper half of spectrum
     mid = len(mag) // 2
     upper = mag[mid:]
@@ -137,7 +164,7 @@ def extract_residual_fingerprint(frame: np.ndarray, sr: int = 8000) -> ResidualF
     residual_energy_ratio = e_r / e_x
     harmonic_to_noise = e_h / e_r
 
-    mag_r = np.abs(np.fft.rfft(residual * np.hanning(n))) + 1e-8
+    mag_r = np.abs(np.fft.rfft(residual * hann(n))) + 1e-8
     log_mag = np.log(mag_r)
     residual_flatness = float(np.exp(np.mean(log_mag)) / (np.mean(mag_r) + 1e-8))
 
@@ -153,6 +180,7 @@ def extract_residual_fingerprint(frame: np.ndarray, sr: int = 8000) -> ResidualF
     phase_irr = _phase_irregularity(x)
     grid = _grid_artifact_score(residual, sr)
 
+    p90, p10 = np.percentile(mag_r, [90, 10])
     vector = np.array(
         [
             residual_energy_ratio,
@@ -167,7 +195,7 @@ def extract_residual_fingerprint(frame: np.ndarray, sr: int = 8000) -> ResidualF
             e_h,
             np.mean(log_mag),
             np.std(log_mag),
-            np.percentile(mag_r, 90) / (np.percentile(mag_r, 10) + 1e-8),
+            p90 / (p10 + 1e-8),
             float(np.max(np.abs(residual))),
             float(np.mean(np.abs(np.diff(residual)))),
             float(np.std(residual)),
