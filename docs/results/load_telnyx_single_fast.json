@@ -1,0 +1,100 @@
+{
+  "label": "single_fast",
+  "date": "2026-12-06",
+  "host": {
+    "cpus": 4,
+    "cpu_model": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "python": "3.13.18",
+    "platform": "Linux-6.18.44-fc-v1252-x86_64-with-glibc2.39"
+  },
+  "settings": {
+    "shards": 0,
+    "max_calls": 64,
+    "seconds_per_call": 15.0,
+    "packet_ms": 20,
+    "encoding": "PCMU",
+    "budget_ms": 20.0,
+    "warmup_packets_excluded": 50,
+    "asr": "none (passthrough); acoustic + fusion + agent + shadow observer only"
+  },
+  "levels": [
+    {
+      "calls": 1,
+      "shed_calls": 0,
+      "decisions": 700,
+      "p50_ms": 6.127,
+      "p95_ms": 9.919,
+      "p99_ms": 11.103,
+      "max_ms": 16.615,
+      "over_budget_frac": 0.0,
+      "drift_ms_last_minus_first_quarter": -0.079,
+      "warmup_p99_ms": 9.486,
+      "unanswered": 0,
+      "errors": [],
+      "server_cpu_cores_used": 0.293,
+      "client_cpu_cores_used": 0.019,
+      "keeps_pace": true,
+      "idle_wait_s_after": 1.0
+    },
+    {
+      "calls": 2,
+      "shed_calls": 0,
+      "decisions": 1400,
+      "p50_ms": 5.739,
+      "p95_ms": 9.85,
+      "p99_ms": 15.566,
+      "max_ms": 40.002,
+      "over_budget_frac": 0.005,
+      "drift_ms_last_minus_first_quarter": 0.294,
+      "warmup_p99_ms": 8.231,
+      "unanswered": 0,
+      "errors": [],
+      "server_cpu_cores_used": 0.552,
+      "client_cpu_cores_used": 0.03,
+      "keeps_pace": true,
+      "idle_wait_s_after": 1.0
+    },
+    {
+      "calls": 4,
+      "shed_calls": 0,
+      "decisions": 2800,
+      "p50_ms": 100.774,
+      "p95_ms": 317.836,
+      "p99_ms": 381.296,
+      "max_ms": 424.754,
+      "over_budget_frac": 0.7646,
+      "drift_ms_last_minus_first_quarter": 152.299,
+      "warmup_p99_ms": 123.188,
+      "unanswered": 0,
+      "errors": [],
+      "server_cpu_cores_used": 0.951,
+      "client_cpu_cores_used": 0.052,
+      "keeps_pace": false,
+      "idle_wait_s_after": 1.0
+    },
+    {
+      "calls": 8,
+      "shed_calls": 0,
+      "decisions": 5004,
+      "p50_ms": 6845.642,
+      "p95_ms": 15047.738,
+      "p99_ms": 16959.232,
+      "max_ms": 17696.978,
+      "over_budget_frac": 1.0,
+      "drift_ms_last_minus_first_quarter": 6728.243,
+      "warmup_p99_ms": 2901.149,
+      "unanswered": 596,
+      "errors": [],
+      "server_cpu_cores_used": 0.98,
+      "client_cpu_cores_used": 0.047,
+      "keeps_pace": false,
+      "idle_wait_s_after": 1.0
+    },
+    {
+      "calls": 16,
+      "not_run": "median above 1000.0 ms at 8 calls"
+    }
+  ],
+  "max_calls_keeping_pace": 2,
+  "note": "Client and server share the host. Latency is send-to-event on loopback, so it includes JSON, base64, G.711 decode, framing, scoring, fusion, the agent step and the reply. Host-specific: rerun on the target host."
+}

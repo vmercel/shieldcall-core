@@ -6,6 +6,7 @@ Channel twin is off. Recommend-only: this API never hangs up a call.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hmac
 import json
@@ -13,6 +14,7 @@ import logging
 import os
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -297,6 +299,41 @@ def _sidecar_quota_per_min() -> int:
         return 60
 
 
+def _env_int(name: str, default: int, minimum: int) -> int:
+    """Read a whole-number setting, refusing to boot on a bad value.
+
+    A typo in a capacity setting must not silently fall back to a
+    default the operator did not choose: a cap that is too high hides
+    overload, one that is too low sheds calls for no reason.
+    """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{name}={raw!r} is not a whole number") from exc
+    if value < minimum:
+        raise RuntimeError(f"{name}={value} is below the minimum {minimum}")
+    return value
+
+
+def max_calls_from_env() -> int:
+    """SHIELDCALL_MAX_CALLS: concurrent analyzed calls before new calls
+    are shed (fail-open, MONITOR-only). Default 8, minimum 1. Size it
+    from a load run on the target host (scripts/load_test_telnyx.py),
+    not from the capacity formula alone."""
+    return _env_int("SHIELDCALL_MAX_CALLS", 8, 1)
+
+
+def shards_from_env() -> int:
+    """SHIELDCALL_SHARDS: shard processes that score call pipelines
+    (ADR-028). 0 (default) keeps every call in this process, as
+    before. N > 0 spreads calls over N processes, least-loaded first;
+    set it to the number of cores the sidecar may use."""
+    return _env_int("SHIELDCALL_SHARDS", 0, 0)
+
+
 def _enforce_new_call_quota(qstore, token_id: str, limit: int) -> None:
     """429 when the per-token new-call budget is spent, or when the quota
     store is unreachable. A dead store freezes new-call opens; the
@@ -450,7 +487,12 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                 "for app-user JWTs). Refusing to serve unauthenticated."
             )
     cfg = PipelineConfig(channel=None, use_conformal=True, fuse_every_n_frames=5)
-    rt = runtime or SidecarRuntime(max_calls=8, pipeline_config=cfg, asr=make_asr_from_env())
+    rt = runtime or SidecarRuntime(
+        max_calls=max_calls_from_env(),
+        pipeline_config=cfg,
+        asr=make_asr_from_env(),
+        shards=shards_from_env(),
+    )
     if rt.pipeline_config.channel is not None:
         raise RuntimeError("live sidecar must not enable the channel twin")
 
@@ -464,6 +506,24 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
         ),
     )
     app.state.runtime = rt
+
+    # Sharded runtime (ADR-028): a push waits on a shard process, so
+    # websocket routes run it on a small thread pool instead of the
+    # event loop, which keeps serving other calls meanwhile. Two
+    # threads per shard is enough: at most one push per shard computes
+    # at a time. Unsharded, pushes stay inline exactly as before.
+    push_executor: Optional[ThreadPoolExecutor] = None
+    if rt.sharded:
+        push_executor = ThreadPoolExecutor(
+            max_workers=max(4, 2 * rt.shard_pool.n_shards),
+            thread_name_prefix="shieldcall-push",
+        )
+    app.state.push_executor = push_executor
+
+    async def _offload(fn, *args):
+        if push_executor is None:
+            return fn(*args)
+        return await asyncio.get_running_loop().run_in_executor(push_executor, fn, *args)
     detector = DetectorApplication(rt)
     app.state.detector = detector
     app.state.quota_store = qstore
@@ -771,13 +831,15 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                 if kind == "close":
                     break
                 if kind == "transcript":
-                    sess.push_transcript(str(msg.get("text") or ""), float(msg.get("t") or 0.0))
+                    await _offload(
+                        sess.push_transcript, str(msg.get("text") or ""), float(msg.get("t") or 0.0)
+                    )
                     hop = np.zeros(400, dtype=np.float32)
-                    events = sess.push_audio(hop, 8000)
+                    events = await _offload(sess.push_audio, hop, 8000)
                     await ws.send_json(_last_event_dict(sess, events))
                 elif kind == "audio":
                     samples = _pcm_to_float(str(msg.get("pcm_s16le_b64") or ""))
-                    events = sess.push_audio(samples, int(msg.get("sr") or 8000))
+                    events = await _offload(sess.push_audio, samples, int(msg.get("sr") or 8000))
                     await ws.send_json(_last_event_dict(sess, events))
                 else:
                     await ws.send_json({"type": "error", "detail": f"unknown type {kind}"})
@@ -856,7 +918,7 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                     return
                 if frames:
                     t0 = time.perf_counter()
-                    events = sess.push_frames(frames)
+                    events = await _offload(sess.push_frames, frames)
                     rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
                     await ws.send_json(_last_event_dict(sess, events))
                 if stream.is_stopped:
@@ -945,7 +1007,7 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                     return
                 if frames:
                     t0 = time.perf_counter()
-                    events = sess.push_frames(frames)
+                    events = await _offload(sess.push_frames, frames)
                     rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
                     await ws.send_json(_last_event_dict(sess, events))
                 if stream.is_stopped:
@@ -1057,7 +1119,7 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                     return
                 if frames:
                     t0 = time.perf_counter()
-                    events = sess.push_frames(frames)
+                    events = await _offload(sess.push_frames, frames)
                     rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
                     await ws.send_json(_last_event_dict(sess, events))
         except WebSocketDisconnect:
@@ -1148,7 +1210,7 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
         events = None
         if inbound:
             t0 = time.perf_counter()
-            events = sess.push_frames(inbound)
+            events = await _offload(sess.push_frames, inbound)
             rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
         result = _last_event_dict(sess, events)
         result["frames"] = len(inbound)
@@ -1250,7 +1312,7 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                     return
                 if frames:
                     t0 = time.perf_counter()
-                    sess.push_frames(frames)
+                    await _offload(sess.push_frames, frames)
                     rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
         except WebSocketDisconnect:
             pass
@@ -1340,7 +1402,7 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                     return
                 if frames:
                     t0 = time.perf_counter()
-                    events = sess.push_frames(frames)
+                    events = await _offload(sess.push_frames, frames)
                     rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
                     await ws.send_json(_last_event_dict(sess, events))
                 if stream.is_finished:

@@ -8,6 +8,7 @@ consistent, realistic view of the call.
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from typing import Iterator, Optional
 
@@ -29,6 +30,25 @@ class Frame:
     frame_index: int
     vad_confidence: float = 1.0
     energy: float = 0.0
+
+
+@functools.lru_cache(maxsize=16)
+def _telephone_band(sr: int):
+    """300-3400 Hz order-4 Butterworth band-pass for ``sr``.
+
+    Designed once per rate instead of on every push: the design is a
+    pure function of the rate, and redoing it cost about a quarter of
+    a millisecond per 20 ms packet in the live sidecar (ADR-028).
+    The arrays are made read-only so a cached design cannot be
+    altered by a caller.
+    """
+    nyq = sr / 2.0
+    low = 300.0 / nyq
+    high = min(3400.0 / nyq, 0.99)
+    b, a = signal.butter(4, [low, high], btype="band")
+    b.setflags(write=False)
+    a.setflags(write=False)
+    return b, a
 
 
 class TelephonyPreprocessor:
@@ -82,10 +102,7 @@ class TelephonyPreprocessor:
     def _bandlimit_telephone(self, x: np.ndarray, sr: int) -> np.ndarray:
         if sr < 8000:
             return x
-        nyq = sr / 2.0
-        low = 300.0 / nyq
-        high = min(3400.0 / nyq, 0.99)
-        b, a = signal.butter(4, [low, high], btype="band")
+        b, a = _telephone_band(int(sr))
         return signal.lfilter(b, a, x).astype(np.float32)
 
     def _resample_if_needed(self, samples: np.ndarray, orig_sr: int) -> np.ndarray:
