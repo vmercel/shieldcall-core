@@ -14,7 +14,7 @@ from typing import Tuple
 import numpy as np
 from scipy import signal
 
-from .residual import extract_residual_fingerprint
+from .residual import extract_residual_fingerprint, hann
 
 FEATURE_DIM = 64
 
@@ -50,7 +50,7 @@ def skew_kurtosis(a: np.ndarray) -> Tuple[float, float]:
     return float(sk), float(ku)
 
 
-def extract_frame_features(frame: np.ndarray, sr: int = 8000) -> np.ndarray:
+def extract_frame_features(frame: np.ndarray, sr: int = 8000, fingerprint=None) -> np.ndarray:
     """
     Extract a 64-D float32 feature vector from one short frame.
 
@@ -58,6 +58,10 @@ def extract_frame_features(frame: np.ndarray, sr: int = 8000) -> np.ndarray:
     Dimensions 16-31: STRF residual fingerprint (padded)
     Dimensions 32-47: cepstral / MFCC-lite under telephone band
     Dimensions 48-63: higher-order / modulation / reserved for aggregation
+
+    ``fingerprint``: the residual fingerprint of this same frame, if the
+    caller already computed it (the scorer does, for its STRF cue), so it
+    is not computed twice. Identical result either way.
     """
     x = frame.astype(np.float32)
     n = len(x)
@@ -67,7 +71,7 @@ def extract_frame_features(frame: np.ndarray, sr: int = 8000) -> np.ndarray:
     # Pre-emphasis
     xp = np.append(x[0], x[1:] - 0.97 * x[:-1])
 
-    window = np.hanning(n)
+    window = hann(n)
     spec = np.fft.rfft(xp * window)
     mag = np.abs(spec) + 1e-8
     log_mag = np.log(mag)
@@ -98,6 +102,7 @@ def extract_frame_features(frame: np.ndarray, sr: int = 8000) -> np.ndarray:
     envelope = np.abs(signal.hilbert(xp))
     mod_energy = float(np.var(envelope))
 
+    q25, q75 = np.percentile(mag, [25, 75])
     classical = np.array(
         [
             centroid / (sr / 2),
@@ -114,14 +119,14 @@ def extract_frame_features(frame: np.ndarray, sr: int = 8000) -> np.ndarray:
             mod_energy,
             np.mean(log_mag),
             np.std(log_mag),
-            np.percentile(mag, 25),
-            np.percentile(mag, 75),
+            q25,
+            q75,
         ],
         dtype=np.float32,
     )
 
     # STRF residual fingerprint
-    fp = extract_residual_fingerprint(x, sr)
+    fp = fingerprint if fingerprint is not None else extract_residual_fingerprint(x, sr)
     strf = fp.vector
     if len(strf) < 16:
         strf = np.pad(strf, (0, 16 - len(strf)))
