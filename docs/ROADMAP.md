@@ -89,7 +89,8 @@ with 1.5% of decisions past 20 ms; 12 calls fall behind.
 2. **Move G.711 decode, framing and envelope handling into the
    shard.** Send raw payload bytes; the front process should only
    route. Rerun at 8 and 12 calls.
-3. **Cut remaining per-frame CPU.** After the moment fix, the
+3. **Cut remaining per-frame CPU.** Partly done 2026-12-07 (exact
+   speedups, 6.0 to 4.2 ms per packet; INNOVATION_LOG). After the moment fix, the
    residual fingerprint, Hilbert envelope and percentiles dominate.
    Batch a push's frames into one vectorized call; no new
    dependencies.
