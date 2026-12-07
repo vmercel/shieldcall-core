@@ -43,3 +43,28 @@ per-call CPU). Numbers on any other host. Multi-host routing.
 It is the measurement base for ROADMAP C.1: proving the
 risk-triggered cascade keeps an SSL detector affordable per call,
 which is candidate invention B.4.
+
+## 2026-12-07: next-generation ideas added to the roadmap
+
+**Added.** Four ideas from Mercel, as `docs/ROADMAP.md` section D,
+in build order: a confidence-gated cascade (always-on screener, heavy
+detectors wake on an anomaly or a money request), codec-level
+scoring of the compressed call stream before decode, an in-band
+challenge-response (barge-in and response-timing tests, since
+ultrasound does not survive a phone line), and, parked, optical
+neural networks.
+
+**Why it matters.** The cascade is how the strongest measured
+detectors (Phase 8 and Phase 11) can go live at an affordable CPU per
+call; codec-level scoring and in-band challenges are the two
+directions with a plausible claim to novelty for voice, pending a
+logged prior-art search.
+
+**Evidence.** None yet; these are ideas. Cited work was checked:
+DeepSFU (SIGCOMM 2026), the UCLA optical result (eLight 2026, with a
+correction: 96.13 percent at 18 streams) and DeFakeQ (arXiv
+2604.08847) are confirmed; blog and journal claims that could not be
+checked are listed as unverified and not cited.
+
+**Classification.** Planning. Nothing is claimed until a "done" line
+in section D has a number in `docs/results/`.
