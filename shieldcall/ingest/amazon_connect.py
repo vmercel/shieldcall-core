@@ -48,6 +48,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .accounting import PacketAccounting
 from .frame import FRAME_SAMPLES_8K, MediaFrame
 
 __all__ = ["AmazonConnectError", "AmazonConnectStream"]
@@ -373,6 +374,16 @@ class AmazonConnectStream:
 
     def stats(self) -> Dict[str, int]:
         return dict(self._stats)
+
+    def take_packet_accounting(self) -> Optional[PacketAccounting]:
+        """Always None (ADR-028): Kinesis fragments are not
+        packets and blocks are not a fixed duration, so a
+        timecode gap counts lost samples but no packet
+        total can be formed without inventing one. The
+        passport's loss stays unobserved on Amazon Connect
+        calls; ``lost_samples`` in stats stays a visibility
+        counter, not a passport input."""
+        return None
 
     def feed_fragment(self, data: bytes) -> List[MediaFrame]:
         """Translate one complete KVS fragment into canonical

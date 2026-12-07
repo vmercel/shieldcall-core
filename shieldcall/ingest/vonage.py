@@ -49,6 +49,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from .accounting import PacketAccounting
 from .frame import FRAME_SAMPLES_8K, MediaFrame
 
 __all__ = ["VonageError", "VonageMediaStream"]
@@ -136,6 +137,15 @@ class VonageMediaStream:
 
     def stats(self) -> Dict[str, int]:
         return dict(self._stats)
+
+    def take_packet_accounting(self) -> Optional[PacketAccounting]:
+        """Always None (ADR-028): Vonage sends no sequence
+        number, timestamp, stream id, or call id, so there
+        is no packet denominator to count expected packets
+        against. The passport's loss stays unobserved on
+        Vonage calls; only the reconnect discontinuity flag
+        says a gap happened."""
+        return None
 
     def handle_message(self, msg: Dict[str, Any]) -> List[MediaFrame]:
         """Route one parsed Vonage JSON text message. Returns the

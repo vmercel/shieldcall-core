@@ -9,7 +9,8 @@ metadata) and RTP media over UDP (one port per stream label).
 recording session's `handle_rtp`. `attach_siprec_listener`
 wires frames into a SidecarRuntime session exactly like the
 Twilio and Asterisk paths (`sess.push_frames`, which notes
-the frame envelope before pushing the audio at 8 kHz).
+the frame envelope and the packet accounting before pushing
+the audio at 8 kHz).
 
 SIP Digest authentication (RFC 3261 §22) is NOT implemented in
 this slice, and RTP carries no credential, so the controls are
@@ -41,14 +42,18 @@ from ..ingest.siprec import (
     SiprecRecordingSession,
     SiprecSipHandler,
 )
+from ..ingest.accounting import PacketAccounting
 from ..ingest.frame import MediaFrame
 from ..runtime.runtime import SidecarRuntime
 
 log = logging.getLogger(__name__)
 
-FrameSink = Callable[[str, List[MediaFrame]], None]
-"""Called with (call_id, frames) for every batch of frames the
-adapter produces. Runs in the event loop; keep it fast."""
+FrameSink = Callable[[str, List[MediaFrame], Optional[PacketAccounting]], None]
+"""Called with (call_id, frames, accounting) for every batch of
+frames the adapter produces, and with (call_id, [], accounting)
+when a datagram carried packet accounting but no complete
+frame. The accounting argument is None when the batch carried
+none. Runs in the event loop; keep it fast."""
 
 DEFAULT_SIP_PORT = 5060
 """The SIP port SIPREC SRCs expect (RFC 3261)."""
@@ -136,6 +141,15 @@ class SiprecRtpListener(asyncio.DatagramProtocol):
             return
         try:
             frames = self.session.handle_rtp(self.label, data)
+            # Packet accounting follows the frames (ADR-028):
+            # one RTP stream carries one track, and the
+            # accounting is taken from the stream that
+            # produced this batch, whatever its track. A
+            # refused label has no stream and no accounting.
+            stream = self.session.streams.get(self.label)
+            accounting = (
+                stream.take_packet_accounting() if stream is not None else None
+            )
         except SiprecError as exc:
             # Fail closed, like the Asterisk listener: a protocol
             # violation ends the stream rather than being guessed
@@ -150,8 +164,8 @@ class SiprecRtpListener(asyncio.DatagramProtocol):
             )
             self.stop()
             return
-        if frames and self.on_frames is not None:
-            self.on_frames(self.session.call_id, frames)
+        if (frames or accounting is not None) and self.on_frames is not None:
+            self.on_frames(self.session.call_id, frames, accounting)
 
     def error_received(self, exc: Exception) -> None:
         log.warning(
@@ -369,12 +383,12 @@ async def attach_siprec_listener(
     and pushed into the session's pipeline at 8 kHz. Returns the
     started listener; the caller owns stopping it.
     """
-    def _push(call_id: str, frames: List[MediaFrame]) -> None:
+    def _push(call_id: str, frames: List[MediaFrame], accounting=None) -> None:
         live = rt.get_call(call_id)
         if live is None:
             return
         t0 = time.perf_counter()
-        live.push_frames(frames)
+        live.push_frames(frames, accounting)
         rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
 
     def _started(session: SiprecRecordingSession) -> None:

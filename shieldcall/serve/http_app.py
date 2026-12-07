@@ -850,13 +850,14 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                 msg = await ws.receive_json()
                 try:
                     frames = stream.handle_message(msg)
+                    accounting = stream.take_packet_accounting()
                 except TwilioError as exc:
                     await ws.send_json({"type": "error", "detail": str(exc)})
                     await ws.close(code=4400, reason=str(exc)[:120])
                     return
-                if frames:
+                if frames or accounting is not None:
                     t0 = time.perf_counter()
-                    events = sess.push_frames(frames)
+                    events = sess.push_frames(frames, accounting)
                     rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
                     await ws.send_json(_last_event_dict(sess, events))
                 if stream.is_stopped:
@@ -939,13 +940,14 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                 msg = await ws.receive_json()
                 try:
                     frames = stream.handle_message(msg)
+                    accounting = stream.take_packet_accounting()
                 except TelnyxError as exc:
                     await ws.send_json({"type": "error", "detail": str(exc)})
                     await ws.close(code=4400, reason=str(exc)[:120])
                     return
-                if frames:
+                if frames or accounting is not None:
                     t0 = time.perf_counter()
-                    events = sess.push_frames(frames)
+                    events = sess.push_frames(frames, accounting)
                     rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
                     await ws.send_json(_last_event_dict(sess, events))
                 if stream.is_stopped:
@@ -1334,13 +1336,14 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                 msg = await ws.receive_json()
                 try:
                     frames = stream.handle_message(msg)
+                    accounting = stream.take_packet_accounting()
                 except InAppError as exc:
                     await ws.send_json({"type": "error", "detail": str(exc)})
                     await ws.close(code=4400, reason=str(exc)[:120])
                     return
-                if frames:
+                if frames or accounting is not None:
                     t0 = time.perf_counter()
-                    events = sess.push_frames(frames)
+                    events = sess.push_frames(frames, accounting)
                     rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
                     await ws.send_json(_last_event_dict(sess, events))
                 if stream.is_finished:

@@ -62,6 +62,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from .accounting import PacketAccounting
 from .frame import FRAME_SAMPLES_8K, MediaFrame
 
 __all__ = ["FreeSwitchError", "FreeSwitchMediaStream"]
@@ -157,6 +158,15 @@ class FreeSwitchMediaStream:
 
     def stats(self) -> Dict[str, int]:
         return dict(self._stats)
+
+    def take_packet_accounting(self) -> Optional[PacketAccounting]:
+        """Always None (ADR-028): mod_audio_fork sends no
+        sequence number and no timestamp, and binary frames
+        are raw L16 with no header, so there is no packet
+        denominator to count expected packets against. The
+        passport's loss stays unobserved on FreeSWITCH
+        calls."""
+        return None
 
     def handle_text(self, text: str) -> List[MediaFrame]:
         """Handle one raw text WebSocket frame. The first frame must

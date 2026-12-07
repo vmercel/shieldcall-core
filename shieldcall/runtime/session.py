@@ -9,6 +9,7 @@ import numpy as np
 
 from ..agent.agent import Decision, DefenseAgent
 from ..agent.hypotheses import Action
+from ..ingest.accounting import PacketAccounting
 from ..ingest.frame import MediaFrame
 from ..pipeline import PipelineConfig, PipelineEvent, ShieldCallPipeline
 from .breaker import CircuitBreaker
@@ -62,30 +63,48 @@ class CallSession:
             events.append(SessionEvent(ev, decision, shed=False, asr_bypassed=asr_bypassed))
         return events
 
-    def push_frames(self, frames: List[MediaFrame]) -> List[SessionEvent]:
-        """Push one ingest batch, noting its envelope first (ADR-027).
+    def push_frames(
+        self,
+        frames: List[MediaFrame],
+        packet_accounting: Optional[PacketAccounting] = None,
+    ) -> List[SessionEvent]:
+        """Push one ingest batch, noting its envelope and packet
+        accounting first (ADR-027, ADR-028).
 
         The Channel Passport needs the declared codec and
         rate before the audio they describe, so the first
         frame in the batch carrying a known codec or rate
         is noted through ``note_channel_envelope`` (known
         parts only; an empty codec or a zero rate means
-        unknown, never a guess) and the concatenated
-        samples are then pushed at the first frame's
-        sample rate. No track filtering is added: the
-        caller supplies the scored leg, as with
-        ``push_audio``. The ``discontinuous`` flags and
-        any packet-gap counts are not consumed here;
-        loss stays unobserved on serve calls until
-        per-adapter packet accounting lands (ADR-027
-        follow-up). An empty batch is a no-op. Closed
-        and shed behaviour match ``push_audio`` exactly,
-        and the envelope is not noted for either.
+        unknown, never a guess). The packet accounting for
+        the batch is noted through
+        ``note_channel_packets`` before the audio too, so
+        the counts land in the passport window the batch's
+        audio completes; a batch with no frames but a
+        non-empty accounting still notes it and returns no
+        events, since a gap that produced no frame is
+        still a loss the next window must see. The
+        concatenated samples are then pushed at the first
+        frame's sample rate. No track filtering is added:
+        the caller supplies the scored leg, as with
+        ``push_audio``. The ``discontinuous`` flags are not
+        consumed here; loss comes only from the accounting
+        the adapter derived from its own protocol, never
+        from a flag. An empty batch with no accounting is
+        a no-op. Closed and shed behaviour match
+        ``push_audio`` exactly, and neither the envelope
+        nor the accounting is noted for either.
         """
         if self.closed:
             raise RuntimeError(f"session {self.call_id} is closed")
         if self.shed:
             return [SessionEvent(None, None, shed=True, asr_bypassed=True)]
+        if packet_accounting is not None and packet_accounting.total > 0:
+            self.pipeline.note_channel_packets(
+                packet_accounting.total,
+                packet_accounting.lost,
+                packet_accounting.concealed,
+            )
         if not frames:
             return []
         for frame in frames:

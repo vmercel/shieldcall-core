@@ -81,7 +81,7 @@ def test_listener_delivers_frames():
     async def run():
         listener = AsteriskUdpListener(
             CALL_ID, host="127.0.0.1", port=0,
-            on_frames=lambda call_id, frames: received.extend(frames),
+            on_frames=lambda call_id, frames, accounting=None: received.extend(frames),
         )
         await listener.start()
         try:
@@ -108,7 +108,7 @@ def test_allowed_peer_drops_other_senders():
     async def run():
         listener = AsteriskUdpListener(
             CALL_ID, host="127.0.0.1", port=0,
-            on_frames=lambda call_id, frames: received.extend(frames),
+            on_frames=lambda call_id, frames, accounting=None: received.extend(frames),
             allowed_peer=good_peer,
         )
         await listener.start()
@@ -131,7 +131,7 @@ def test_protocol_error_stops_listener():
     async def run():
         listener = AsteriskUdpListener(
             CALL_ID, host="127.0.0.1", port=0,
-            on_frames=lambda call_id, frames: received.extend(frames),
+            on_frames=lambda call_id, frames, accounting=None: received.extend(frames),
         )
         await listener.start()
         try:
@@ -206,7 +206,7 @@ def test_listener_delivers_frames_over_loopback():
     async def run():
         listener = AsteriskUdpListener(
             CALL_ID, host="127.0.0.1", port=0,
-            on_frames=lambda call_id, frames: received.extend(frames),
+            on_frames=lambda call_id, frames, accounting=None: received.extend(frames),
         )
         await listener.start()
         try:

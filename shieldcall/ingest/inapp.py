@@ -52,6 +52,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from .accounting import PacketAccounting
 from .frame import FRAME_MS, FRAME_SAMPLES_8K, MediaFrame
 from .opus import OpusDecoder, OpusDecoderUnavailable, OpusError
 
@@ -147,6 +148,15 @@ class InAppMediaStream:
         self._gap_before_next_frame = False
         self._frames = 0
         self._emitted_samples = 0
+        # Packet accounting pending for take_packet_accounting
+        # (ADR-028), for the far-end leg only. A packet counts
+        # when it is appended to the frame buffer in sequence
+        # order (see _append_decoded); a packet still held in
+        # the reorder buffer, or discarded at finish, counts
+        # in neither total nor lost. The near-end leg never
+        # appends, so a near-end stream's take returns None.
+        self._pending_total = 0
+        self._pending_lost = 0
         self._stats: Dict[str, int] = {
             "messages": 0,
             "media_messages": 0,
@@ -179,6 +189,25 @@ class InAppMediaStream:
 
     def stats(self) -> Dict[str, int]:
         return dict(self._stats)
+
+    def take_packet_accounting(self) -> Optional[PacketAccounting]:
+        """Packet delta since the last take, or None when no
+        far-end packet was appended (ADR-028). The counts
+        clear as they are returned, so a delta is forwarded
+        once. Lost counts are sequence distances only: a
+        sender-clock jump with a continuous sequence is
+        lost time with no lost packet count and contributes
+        nothing here. A near-end stream always returns None:
+        its audio is never decoded or framed, and its
+        sequence accounting stays in stats only."""
+        if self._pending_total == 0:
+            return None
+        accounting = PacketAccounting(
+            total=self._pending_total, lost=self._pending_lost
+        )
+        self._pending_total = 0
+        self._pending_lost = 0
+        return accounting
 
     def handle_message(self, msg: Dict[str, Any]) -> List[MediaFrame]:
         """Route one parsed JSON message. Returns the canonical
@@ -384,6 +413,13 @@ class InAppMediaStream:
             distance = (smallest - self._expected_seq) % _SEQ_MODULUS
             self._stats["gaps"] += 1
             self._stats["lost_packets"] += distance
+            # The missing sequences join the expected total,
+            # so the passport's loss rate divides by received
+            # plus lost (ADR-028). The timestamp-derived
+            # lost_samples below are not packet counts and
+            # stay out of the accounting.
+            self._pending_lost += distance
+            self._pending_total += distance
             self._stats["lost_samples"] += max(
                 0, round((packet.timestamp - anchor) / (RTP_CLOCK / OUTPUT_RATE))
             )
@@ -445,6 +481,7 @@ class InAppMediaStream:
             self._gap_before_next_frame = True
         if self._buffer.size == 0:
             self._buffer_t_sec = packet_t_sec
+        self._pending_total += 1
         self._buffer = np.concatenate([self._buffer, samples])
 
     def _drain_frames(self) -> List[MediaFrame]:

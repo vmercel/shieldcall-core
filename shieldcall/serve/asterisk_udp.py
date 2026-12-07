@@ -7,7 +7,8 @@ port per call, feeds each datagram to its `AsteriskRtpStream`, and
 hands the resulting frames to an `on_frames` callback.
 `attach_asterisk_listener` wires that callback to a SidecarRuntime
 session exactly like the Twilio websocket route (`sess.push_frames`,
-which notes the frame envelope before pushing the audio), and
+which notes the frame envelope and the packet accounting before
+pushing the audio), and
 refuses to start when the call does not already exist (P2-6b: no
 implicit call creation).
 
@@ -35,15 +36,19 @@ import logging
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
+from ..ingest.accounting import PacketAccounting
 from ..ingest.asterisk import AsteriskError, AsteriskRtpStream
 from ..ingest.frame import MediaFrame
 from ..runtime.runtime import SidecarRuntime
 
 log = logging.getLogger(__name__)
 
-FrameSink = Callable[[str, List[MediaFrame]], None]
-"""Called with (call_id, frames) for every batch of frames the
-adapter produces. Runs in the event loop; keep it fast."""
+FrameSink = Callable[[str, List[MediaFrame], Optional[PacketAccounting]], None]
+"""Called with (call_id, frames, accounting) for every batch of
+frames the adapter produces, and with (call_id, [], accounting)
+when a datagram carried packet accounting but no complete
+frame. The accounting argument is None when the batch carried
+none. Runs in the event loop; keep it fast."""
 
 
 class AsteriskUdpListener(asyncio.DatagramProtocol):
@@ -136,6 +141,7 @@ class AsteriskUdpListener(asyncio.DatagramProtocol):
             return
         try:
             frames = self.stream.handle_datagram(data)
+            accounting = self.stream.take_packet_accounting()
         except AsteriskError as exc:
             # Fail closed, like the Twilio route: a protocol
             # violation ends the stream rather than being guessed
@@ -149,8 +155,8 @@ class AsteriskUdpListener(asyncio.DatagramProtocol):
             )
             self.stop()
             return
-        if frames and self.on_frames is not None:
-            self.on_frames(self.call_id, frames)
+        if (frames or accounting is not None) and self.on_frames is not None:
+            self.on_frames(self.call_id, frames, accounting)
 
     def error_received(self, exc: Exception) -> None:
         log.warning("asterisk listener for call %s socket error: %s", self.call_id, exc)
@@ -180,12 +186,12 @@ async def attach_asterisk_listener(
     if sess is None:
         raise ValueError(f"unknown call_id {call_id!r}: open the call first")
 
-    def _push(_call_id: str, frames: List[MediaFrame]) -> None:
+    def _push(_call_id: str, frames: List[MediaFrame], accounting=None) -> None:
         live = rt.get_call(call_id)
         if live is None:
             return
         t0 = time.perf_counter()
-        live.push_frames(frames)
+        live.push_frames(frames, accounting)
         rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
 
     listener = AsteriskUdpListener(

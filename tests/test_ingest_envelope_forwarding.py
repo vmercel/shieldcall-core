@@ -348,5 +348,9 @@ def test_twilio_route_forwards_envelope_to_the_passport():
     assert passport.declared_codec == "PCMU"
     assert passport.declared_rate == 8000
     assert passport.cell == "narrowband_g711"
-    assert passport.loss_observed is False
+    # ADR-028: packet accounting makes the loss rate observed
+    # (0.0 on this clean stream) where ADR-027 left it
+    # unobserved; the counts, not the absence, are reported.
+    assert passport.loss_observed is True
+    assert passport.loss_rate == 0.0
     c.delete(f"/v1/calls/{CALL_ID}")

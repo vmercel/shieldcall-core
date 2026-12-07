@@ -65,6 +65,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from .accounting import PacketAccounting
 from .frame import FRAME_MS, FRAME_SAMPLES_8K, MediaFrame
 from .g711 import alaw_decode, mulaw_decode
 
@@ -159,6 +160,12 @@ class TelnyxMediaStream:
         # highest chunk seen means Telnyx lost media somewhere on the
         # stream, on either leg. Tracked globally, never per track.
         self._max_chunk: Optional[int] = None
+        # Packet accounting pending for take_packet_accounting
+        # (ADR-028), for the analyzed track only. The other
+        # track's messages and the shared chunk counter never
+        # enter these counts.
+        self._pending_total = 0
+        self._pending_lost = 0
         self._stats: Dict[str, int] = {
             "messages": 0,
             "media_messages": 0,
@@ -167,6 +174,7 @@ class TelnyxMediaStream:
             "samples": 0,
             "gaps": 0,
             "lost_samples": 0,
+            "lost_packets": 0,
             "chunk_gaps": 0,
             "duplicates_dropped": 0,
             "out_of_order_dropped": 0,
@@ -188,6 +196,24 @@ class TelnyxMediaStream:
 
     def stats(self) -> Dict[str, int]:
         return dict(self._stats)
+
+    def take_packet_accounting(self) -> Optional[PacketAccounting]:
+        """Packet delta since the last take, or None when no
+        analyzed-track media message was handled (ADR-028).
+        The counts clear as they are returned, so a delta is
+        forwarded once. Lost counts are whole payloads only:
+        an RTP timestamp gap is divided by the previous
+        payload's sample count and rounded down; the shared
+        chunk counter contributes nothing, since it cannot
+        say which leg lost media."""
+        if self._pending_total == 0:
+            return None
+        accounting = PacketAccounting(
+            total=self._pending_total, lost=self._pending_lost
+        )
+        self._pending_total = 0
+        self._pending_lost = 0
+        return accounting
 
     def handle_message(self, msg: Dict[str, Any]) -> List[MediaFrame]:
         """Route one parsed Telnyx JSON message. Returns the canonical
@@ -339,6 +365,17 @@ class TelnyxMediaStream:
                 gap_samples = timestamp - expected
                 self._stats["gaps"] += 1
                 self._stats["lost_samples"] += gap_samples
+                # Whole missing payloads only, rounded down
+                # (ADR-028): the previous payload's sample
+                # count is the payload size, and a gap that
+                # is not a whole number of payloads leaves
+                # its remainder uncounted rather than
+                # inventing a fractional packet.
+                prev_samples = state.last_duration_samples or duration_samples
+                lost_packets = gap_samples // prev_samples if prev_samples > 0 else 0
+                self._stats["lost_packets"] += lost_packets
+                self._pending_lost += lost_packets
+                self._pending_total += lost_packets
                 discontinuous = True
                 # A partial buffered frame straddles the gap: its
                 # samples end at expected while the new audio starts
@@ -359,6 +396,7 @@ class TelnyxMediaStream:
             state.buffer_t = timestamp
         decode = ENCODINGS[self.encoding or "PCMU"]
         samples = decode(raw)
+        self._pending_total += 1
         state.buffer = np.concatenate([state.buffer, samples]) if state.buffer.size else samples
         self._stats["samples"] += int(samples.size)
         return self._drain_frames(state, track, discontinuous)

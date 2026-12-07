@@ -27,6 +27,7 @@ from typing import Callable, Dict, List, Optional
 
 import numpy as np
 
+from .accounting import PacketAccounting
 from .frame import FRAME_MS, FRAME_SAMPLES_8K, MediaFrame
 
 SAMPLE_RATE = 8000
@@ -189,12 +190,20 @@ class RtpStream:
         # buffered sample not yet emitted as a frame.
         self._buffer_t_sec: Optional[float] = None
         self._frames = 0
+        # Packet accounting pending for take_packet_accounting
+        # (ADR-028): expected packets handled since the last
+        # take, and the packets among them known lost from
+        # sequence jumps. Timestamp-only gaps and SSRC
+        # re-pins add no lost count (see handle_datagram).
+        self._pending_total = 0
+        self._pending_lost = 0
         self._stats: Dict[str, int] = {
             "packets": 0,
             "frames": 0,
             "samples": 0,
             "gaps": 0,
             "lost_samples": 0,
+            "lost_packets": 0,
             "duplicates_dropped": 0,
             "out_of_order_dropped": 0,
             "discarded_on_stop": 0,
@@ -215,6 +224,23 @@ class RtpStream:
 
     def stats(self) -> Dict[str, int]:
         return dict(self._stats)
+
+    def take_packet_accounting(self) -> Optional[PacketAccounting]:
+        """Packet delta since the last take, or None when no
+        packet was handled (ADR-028). The counts clear as
+        they are returned, so a delta is forwarded once.
+        Duplicates and out-of-order packets never entered
+        the pending counts; a timestamp-only gap or an SSRC
+        re-pin contributed its received packet only, with
+        no lost count."""
+        if self._pending_total == 0:
+            return None
+        accounting = PacketAccounting(
+            total=self._pending_total, lost=self._pending_lost
+        )
+        self._pending_total = 0
+        self._pending_lost = 0
+        return accounting
 
     def handle_datagram(self, data: bytes) -> List[MediaFrame]:
         """Translate one raw UDP datagram into canonical frames.
@@ -286,10 +312,15 @@ class RtpStream:
         discontinuous = False
         if seq_diff > 1:
             # Sequence jump: lost packets, each carrying as many
-            # samples as the last payload did.
+            # samples as the last payload did. The lost packets
+            # join the expected total, so the passport's loss
+            # rate divides by received plus lost (ADR-028).
             lost_packets = seq_diff - 1
             self._stats["gaps"] += 1
+            self._stats["lost_packets"] += lost_packets
             self._stats["lost_samples"] += lost_packets * self._last_payload_samples
+            self._pending_lost += lost_packets
+            self._pending_total += lost_packets
             discontinuous = True
         elif ts_diff > self._last_payload_samples:
             # Sequence continuous but the presentation clock jumped:
@@ -340,6 +371,7 @@ class RtpStream:
 
     def _ingest(self, packet: _RtpPacket, discontinuous: bool) -> List[MediaFrame]:
         samples = self._decode(packet.payload)
+        self._pending_total += 1
         self._buffer = (
             np.concatenate([self._buffer, samples]) if self._buffer.size else samples
         )

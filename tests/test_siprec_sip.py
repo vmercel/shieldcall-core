@@ -341,7 +341,7 @@ def test_sip_listener_answers_invite_and_starts_media():
             sip_port=0,
             rtp_port_range=(40000, 40009),
             allowed_srcs={SRC_IP},
-            on_frames=lambda call_id, frames: received.extend(frames),
+            on_frames=lambda call_id, frames, accounting=None: received.extend(frames),
         )
         await listener.start()
         fake = _FakeTransport()
@@ -420,7 +420,7 @@ def test_rtp_listener_drops_wrong_peer():
             "1",
             host="127.0.0.1",
             port=0,
-            on_frames=lambda call_id, frames: received.extend(frames),
+            on_frames=lambda call_id, frames, accounting=None: received.extend(frames),
             allowed_peer=(SRC_IP, 50000),
         )
         await listener.start()
@@ -542,7 +542,7 @@ def test_sip_listener_answers_over_loopback():
             sip_port=0,
             rtp_port_range=(40300, 40309),
             allowed_srcs={"127.0.0.1"},
-            on_frames=lambda call_id, frames: received.extend(frames),
+            on_frames=lambda call_id, frames, accounting=None: received.extend(frames),
         )
         await listener.start()
         try:
