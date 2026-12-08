@@ -38,6 +38,10 @@ from .passport import (
     estimate_passport,
     gate_weights,
 )
+from .speaker_embedding import (
+    SpeakerContinuityFeed,
+    SslSpeakerEmbeddingSource,
+)
 
 __all__ = [
     "AcousticDeepfakeScorer",
@@ -76,4 +80,6 @@ __all__ = [
     "calibrated_llr",
     "estimate_passport",
     "gate_weights",
+    "SpeakerContinuityFeed",
+    "SslSpeakerEmbeddingSource",
 ]

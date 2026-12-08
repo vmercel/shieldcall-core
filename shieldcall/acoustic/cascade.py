@@ -421,8 +421,20 @@ class Phase8Tier1Scorer:
         self._bias = bias
         self.meta = meta
 
-    def score_window(self, samples: np.ndarray, sample_rate: int) -> Tier1Result:
-        """Score one 2 s window; raise Tier1UnavailableError if Tier 1 is absent."""
+    def hidden_statistics(self, samples: np.ndarray, sample_rate: int) -> np.ndarray:
+        """Hidden-state statistics for one window (ADR-029).
+
+        Returns the (1 + max layer) by (2 x hidden width)
+        array the backbone embed step produces: row 0 is
+        the embedding output, rows 1 and up are the
+        transformer layers, each row the time mean
+        followed by the time standard deviation. The
+        same validation as ``score_window`` applies, and
+        the returned array is a copy, so a caller cannot
+        mutate the scorer's next score. Tier 1 scoring
+        and the speaker-embedding source (ADR-029) share
+        this one backbone path.
+        """
         arr = np.asarray(samples, dtype=np.float32)
         if arr.ndim != 1 or arr.size == 0:
             raise ValueError("samples must be a non-empty one-dimensional array")
@@ -437,6 +449,16 @@ class Phase8Tier1Scorer:
             raise ValueError("window is too short to score: need at least 0.5 s")
         samples16k = self._to_16k(arr, int(sample_rate))
         features = self._embed(samples16k)
+        return np.array(features, dtype=np.float64, copy=True)
+
+    def score_window(self, samples: np.ndarray, sample_rate: int) -> Tier1Result:
+        """Score one 2 s window; raise Tier1UnavailableError if Tier 1 is absent."""
+        arr = np.asarray(samples, dtype=np.float32)
+        if arr.ndim != 1 or arr.size == 0:
+            raise ValueError("samples must be a non-empty one-dimensional array")
+        if not bool(np.isfinite(arr).all()):
+            raise ValueError("samples must be finite")
+        features = self.hidden_statistics(arr, int(sample_rate))
         flat = np.asarray(features, dtype=np.float64)[list(self.layers), :].reshape(-1)
         if flat.size != self._weights.size:
             raise Tier1UnavailableError(
