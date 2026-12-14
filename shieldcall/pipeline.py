@@ -43,6 +43,13 @@ class PipelineConfig:
     suspicious_threshold: float = 0.35
     high_risk_threshold: float = 0.62
     use_conformal: bool = True
+    # ADR-035 ablation knob, forwarded to FusionEngine.
+    # The default is the historical residual lift;
+    # 0.0 removes the residual cue's second entry for
+    # measurement. Production keeps the default until
+    # the ADR-035 acceptance test passes on a larger
+    # or real-spoof corpus.
+    residual_lift_weight: float = 0.65
     channel: Optional[ChannelConfig] = None
     fuse_every_n_frames: int = 5
     # Shadow wiring (ADR-018): the cascade and the factorial
@@ -131,6 +138,7 @@ class ShieldCallPipeline:
             linguistic_weight=self.config.linguistic_weight,
             suspicious_threshold=self.config.suspicious_threshold,
             high_risk_threshold=self.config.high_risk_threshold,
+            residual_lift_weight=self.config.residual_lift_weight,
             use_conformal=self.config.use_conformal,
         )
         self.asr: ASRBridge = asr or PassthroughASR()

@@ -71,6 +71,7 @@ class FusionEngine:
         high_risk_threshold: float = 0.62,
         history_len: int = 40,
         coactivation_window: int = 15,
+        residual_lift_weight: float = 0.65,
         use_conformal: bool = True,
         conformal_alpha: float = 0.1,
     ):
@@ -79,6 +80,18 @@ class FusionEngine:
         self.suspicious_threshold = suspicious_threshold
         self.high_risk_threshold = high_risk_threshold
         self.coactivation_window = coactivation_window
+        # ADR-035: weight of the residual cue's second
+        # entry into the effective synth score. The
+        # default 0.65 is the historical behaviour,
+        # unchanged. 0.0 removes the double entry (the
+        # cue still counts once, inside the frame score)
+        # for ablation; no other value is adopted.
+        if not 0.0 <= residual_lift_weight <= 1.0:
+            raise ValueError(
+                "residual_lift_weight must be in [0, 1], "
+                f"got {residual_lift_weight!r}"
+            )
+        self.residual_lift_weight = float(residual_lift_weight)
         self.use_conformal = use_conformal
 
         self._history: Deque[float] = deque(maxlen=history_len)
@@ -140,7 +153,10 @@ class FusionEngine:
         synth_peak = float(max(self._ac_hist)) if self._ac_hist else synth_last
         synth = 0.55 * synth_peak + 0.45 * synth_last
         residual_cue = float(getattr(ac, "residual_cue", 0.0) or 0.0) if ac else 0.0
-        synth_eff = float(np.clip(max(synth, 0.65 * residual_cue + 0.35 * synth), 0.0, 1.0))
+        w = self.residual_lift_weight
+        synth_eff = float(
+            np.clip(max(synth, w * residual_cue + (1.0 - w) * synth), 0.0, 1.0)
+        )
         ac_conf = ac.confidence if ac and (ac.is_speech or self._ac_hist) else 0.0
         return synth_eff, ac_conf
 
