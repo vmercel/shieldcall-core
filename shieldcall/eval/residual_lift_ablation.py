@@ -40,6 +40,14 @@ is reported for the record only. It adopts nothing:
 the FusionEngine default stays at the historical
 0.65 weight until the same test passes on a corpus
 that can carry the verdict.
+
+ADR-036 runs the same test on the larger held-out
+corpus (every speaker the scorer was not fitted on)
+and adds a speaker-level sensitivity check beside
+the clip-level medians: per-speaker medians first,
+then the median across speakers, so a separation
+driven by a few speakers is visible. The registered
+verdict still comes from the clip-level medians.
 """
 
 from __future__ import annotations
@@ -64,6 +72,15 @@ class KindAblation:
     median_max_effective_on: Optional[float]
     median_max_effective_off: Optional[float]
     max_reported_diff: float
+    # ADR-036 speaker-level sensitivity: median across
+    # speakers of each speaker's median clip value.
+    # Clips without a speaker contribute no row, so a
+    # corpus with no speaker ids reports None here.
+    n_speakers: int = 0
+    speaker_median_median_effective_on: Optional[float] = None
+    speaker_median_median_effective_off: Optional[float] = None
+    speaker_median_max_effective_on: Optional[float] = None
+    speaker_median_max_effective_off: Optional[float] = None
 
     def to_dict(self) -> Dict[str, object]:
         return dict(self.__dict__)
@@ -128,11 +145,40 @@ def _clip_values(clip: ClipDecomposition):
     return on, off
 
 
+def _speaker_median(
+    selected: Sequence[ClipDecomposition],
+    pairs,
+    condition: int,
+    position: int,
+) -> Optional[float]:
+    """Median across speakers of per-speaker medians.
+
+    ``condition`` is 0 for lift on, 1 for lift off;
+    ``position`` is the _clip_values index (1 median
+    row, 2 maximum row). Clips with no speaker id or
+    no speech rows contribute nothing.
+    """
+    by_speaker: Dict[str, List[Optional[float]]] = {}
+    for clip, pair in zip(selected, pairs):
+        if clip.speaker_id is None:
+            continue
+        by_speaker.setdefault(clip.speaker_id, []).append(
+            pair[condition][position]
+        )
+    per_speaker = [
+        _median(values) for values in by_speaker.values()
+    ]
+    return _median(per_speaker)
+
+
 def ablate_kind(
     kind: str, clips: Sequence[ClipDecomposition]
 ) -> KindAblation:
     selected = [clip for clip in clips if clip.kind == kind]
     pairs = [_clip_values(clip) for clip in selected]
+    speakers = {
+        clip.speaker_id for clip in selected if clip.speaker_id is not None
+    }
     return KindAblation(
         kind=kind,
         n_clips=len(selected),
@@ -144,6 +190,19 @@ def ablate_kind(
         median_max_effective_off=_median([p[1][2] for p in pairs]),
         max_reported_diff=max(
             (clip.max_reported_diff for clip in selected), default=0.0
+        ),
+        n_speakers=len(speakers),
+        speaker_median_median_effective_on=_speaker_median(
+            selected, pairs, 0, 1
+        ),
+        speaker_median_median_effective_off=_speaker_median(
+            selected, pairs, 1, 1
+        ),
+        speaker_median_max_effective_on=_speaker_median(
+            selected, pairs, 0, 2
+        ),
+        speaker_median_max_effective_off=_speaker_median(
+            selected, pairs, 1, 2
         ),
     )
 

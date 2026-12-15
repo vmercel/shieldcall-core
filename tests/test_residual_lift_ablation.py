@@ -41,7 +41,7 @@ def _row(blend: float, residual: float) -> FuseRow:
     )
 
 
-def _clip(kind: str, rows) -> ClipDecomposition:
+def _clip(kind: str, rows, speaker_id=None) -> ClipDecomposition:
     return ClipDecomposition(
         kind=kind,
         full_clip_mean=0.5,
@@ -53,6 +53,7 @@ def _clip(kind: str, rows) -> ClipDecomposition:
         n_speech_frames=len(rows),
         fuse_rows=tuple(rows),
         max_reported_diff=0.0,
+        speaker_id=speaker_id,
     )
 
 
@@ -162,6 +163,53 @@ def test_script_rejects_bad_arguments_without_writing(tmp_path):
     output = tmp_path / "report.json"
     result = subprocess.run(
         [sys.executable, str(SCRIPT), "--nonsense", "--output", str(output)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert not output.exists()
+
+
+def test_speaker_level_medians_aggregate_per_speaker_first():
+    # Speaker A contributes three clips at blend 0.9,
+    # speaker B one clip at 0.1. The clip-level median
+    # is 0.9; the speaker-level median averages the
+    # two speaker medians and lands at 0.5, so a
+    # separation carried by one speaker is visible.
+    clips = [
+        _clip("bona", [_row(0.9, 0.0)], speaker_id="A"),
+        _clip("bona", [_row(0.9, 0.0)], speaker_id="A"),
+        _clip("bona", [_row(0.9, 0.0)], speaker_id="A"),
+        _clip("bona", [_row(0.1, 0.0)], speaker_id="B"),
+    ]
+    summary = ablate_kind("bona", clips)
+    assert summary.n_speakers == 2
+    assert summary.median_max_effective_off == pytest.approx(0.9)
+    assert summary.speaker_median_max_effective_off == pytest.approx(0.5)
+    assert summary.speaker_median_median_effective_off == pytest.approx(0.5)
+
+
+def test_speakerless_clips_contribute_no_speaker_row():
+    summary = ablate_kind("bona", [_clip("bona", [_row(0.5, 1.0)])])
+    assert summary.n_speakers == 0
+    assert summary.speaker_median_max_effective_on is None
+    assert summary.speaker_median_max_effective_off is None
+    # Clip-level medians are unaffected.
+    assert summary.median_max_effective_on == pytest.approx(0.825)
+
+
+def test_script_rejects_zero_test_speakers_without_writing(tmp_path):
+    output = tmp_path / "report.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--test-speakers",
+            "0",
+            "--output",
+            str(output),
+        ],
         capture_output=True,
         text=True,
         check=False,

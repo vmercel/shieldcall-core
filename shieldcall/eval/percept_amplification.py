@@ -116,6 +116,11 @@ class ClipDecomposition:
     n_speech_frames: int
     fuse_rows: Tuple[FuseRow, ...]
     max_reported_diff: float
+    # ADR-036: which speaker the clip came from, when
+    # known. The LPC counterpart of a bona fide clip
+    # carries the same speaker, since it is derived
+    # from that clip. None for synthetic constructions.
+    speaker_id: Optional[str] = None
 
     @property
     def speech_rows(self) -> Tuple[FuseRow, ...]:
@@ -168,6 +173,7 @@ class ClipDecomposition:
         peak_row = self.max_row
         return {
             "kind": self.kind,
+            "speaker_id": self.speaker_id,
             "full_clip_mean": self.full_clip_mean,
             "truncated_frame_mean": self.truncated_frame_mean,
             "truncated_frame_p90": self.truncated_frame_p90,
@@ -286,7 +292,13 @@ def _pipeline_stage(audio: np.ndarray, sr: int, scorer) -> Tuple[List[FuseRow], 
     return rows, max_diff
 
 
-def decompose_clip(audio: np.ndarray, sr: int, scorer, kind: str) -> ClipDecomposition:
+def decompose_clip(
+    audio: np.ndarray,
+    sr: int,
+    scorer,
+    kind: str,
+    speaker_id: Optional[str] = None,
+) -> ClipDecomposition:
     """Decompose one clip across the three stages."""
     if scorer is None:
         raise ValueError("decomposition needs a scorer")
@@ -308,6 +320,7 @@ def decompose_clip(audio: np.ndarray, sr: int, scorer, kind: str) -> ClipDecompo
         n_speech_frames=len(probs),
         fuse_rows=tuple(rows),
         max_reported_diff=max_diff,
+        speaker_id=speaker_id,
     )
 
 
@@ -411,9 +424,26 @@ def decompose_corpus(
     sr = bona[0].sample_rate
     clips: List[ClipDecomposition] = []
     for clip in bona:
-        clips.append(decompose_clip(clip.audio, clip.sample_rate, scorer, "bona"))
-    for audio in spoof:
-        clips.append(decompose_clip(audio, sr, scorer, "spoof"))
+        clips.append(
+            decompose_clip(
+                clip.audio,
+                clip.sample_rate,
+                scorer,
+                "bona",
+                speaker_id=clip.speaker_id,
+            )
+        )
+    for index, audio in enumerate(spoof):
+        # Spoof audio is the vocoded counterpart of the
+        # bona fide clip at the same index when the two
+        # sequences line up; only then is the speaker
+        # known.
+        speaker_id = (
+            bona[index].speaker_id if index < len(bona) else None
+        )
+        clips.append(
+            decompose_clip(audio, sr, scorer, "spoof", speaker_id=speaker_id)
+        )
     summaries = {
         kind: summarize_kind(kind, clips) for kind in ("bona", "spoof")
     }
