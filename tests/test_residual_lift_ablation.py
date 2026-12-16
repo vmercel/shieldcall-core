@@ -1,4 +1,4 @@
-"""Tests for the residual-lift ablation (ADR-035)."""
+"""Tests for the residual-lift ablation (ADR-035, adopted ADR-037)."""
 
 from __future__ import annotations
 
@@ -82,9 +82,23 @@ def _li() -> LinguisticScore:
     )
 
 
-def test_default_lift_weight_is_historical_behaviour():
+def test_default_lift_weight_is_adopted_zero():
+    # ADR-037: the ADR-035 acceptance test passed on
+    # the larger corpus (ADR-036), so weight 0 is the
+    # production default and a residual cue at 1.0
+    # cannot lift the blend.
     fe = FusionEngine(use_conformal=False)
-    assert fe.residual_lift_weight == pytest.approx(0.65)
+    assert fe.residual_lift_weight == pytest.approx(0.0)
+    fe.update_acoustic(_ac(0.5, residual=1.0))
+    fe.update_linguistic(_li())
+    risk = fe.fuse(1.0)
+    assert risk.acoustic_synth_prob == pytest.approx(0.5)
+
+
+def test_historical_lift_weight_still_exact_when_set():
+    # The pre-adoption behaviour remains one explicit
+    # argument away, for comparison and rollback.
+    fe = FusionEngine(use_conformal=False, residual_lift_weight=0.65)
     fe.update_acoustic(_ac(0.5, residual=1.0))
     fe.update_linguistic(_li())
     risk = fe.fuse(1.0)
@@ -120,7 +134,7 @@ def test_pipeline_config_forwards_lift_weight():
         assert pipe.fusion.residual_lift_weight == 0.0
     finally:
         pipe.close()
-    assert PipelineConfig().residual_lift_weight == pytest.approx(0.65)
+    assert PipelineConfig().residual_lift_weight == pytest.approx(0.0)
 
 
 def test_ablation_removes_lift_and_reselects_max_row():
@@ -216,3 +230,25 @@ def test_script_rejects_zero_test_speakers_without_writing(tmp_path):
     )
     assert result.returncode != 0
     assert not output.exists()
+
+
+def test_ablation_lift_on_uses_historical_weight_post_adoption():
+    # Post-adoption decomposition rows carry effective
+    # equal to blend (weight 0). The ablation must
+    # still compute lift-on at the historical 0.65
+    # from blend and residual cue, or the comparison
+    # degenerates and cannot be re-run on a future
+    # real-spoof corpus.
+    row = FuseRow(
+        timestamp_sec=0.0,
+        has_speech=True,
+        last=0.5,
+        peak=0.5,
+        blend=0.5,
+        residual_cue=1.0,
+        effective=0.5,
+        reported=0.5,
+    )
+    summary = ablate_kind("bona", [_clip("bona", [row])])
+    assert summary.median_max_effective_on == pytest.approx(0.825)
+    assert summary.median_max_effective_off == pytest.approx(0.5)

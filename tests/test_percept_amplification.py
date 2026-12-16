@@ -29,7 +29,9 @@ class _StubScorer:
 
     Speech on every frame. The residual cue runs high
     and the prototype cue low, mirroring the measured
-    corpus, so the residual lift binds on most rows.
+    corpus, so the historical residual lift would bind
+    on most rows; since ADR-037 the default weight is
+    0 and it must not.
     Embedding is None so the pipeline's coverage-gap
     path stays out of the stub.
     """
@@ -79,13 +81,14 @@ def test_decomposition_stages_and_replication_agree_with_pipeline():
     assert result.max_reported_diff < 1e-9
     for row in result.speech_rows:
         assert row.blend == pytest.approx(0.55 * row.peak + 0.45 * row.last)
-        assert row.effective == pytest.approx(
-            max(row.blend, 0.65 * row.residual_cue + 0.35 * row.blend)
-        )
+        # ADR-037: default weight 0, so the effective
+        # synth is the blend however high the residual
+        # cue runs, and the replication still agrees
+        # with what the pipeline reported.
+        assert row.effective == pytest.approx(row.blend)
         assert row.reported == pytest.approx(row.effective)
-    # The residual lift binds and is measured, not assumed.
-    assert result.residual_lift_share == pytest.approx(1.0)
-    assert result.median_residual_lift > 0.0
+    assert result.residual_lift_share == pytest.approx(0.0)
+    assert result.median_residual_lift == pytest.approx(0.0)
     assert result.max_row is not None
     assert result.max_row.effective >= result.median_effective
     assert result.first_speech_row is result.speech_rows[0]

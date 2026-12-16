@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure the residual-lift ablation (ADR-035, ADR-036).
+"""Measure the residual-lift ablation (ADR-035, ADR-036, ADR-037).
 
 Fits the acoustic scorer exactly as the ADR-032 to
 ADR-034 scripts do (8 train speakers, 2 utterances,
@@ -20,8 +20,10 @@ registered verdict still comes from the clip level.
 
 The report goes to stdout, or to --output when
 given; no file is written without --output. This
-script measures only: the production default stays
-at the historical lift weight whatever the verdict.
+script measures only. Since ADR-037 the production
+default is weight 0, and lift-on rows are computed
+at the historical 0.65 explicitly, so the comparison
+is the same one ADR-035 registered.
 Exit 1 when the speech data is missing, there are
 not enough speakers, or the arguments are bad, 0
 when the measurement completes.

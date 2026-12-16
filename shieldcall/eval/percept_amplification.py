@@ -18,7 +18,10 @@ guessed:
    speech frame score, the peak over the last 15 speech
    frames, the 0.55 peak / 0.45 last blend, the residual
    cue, and the effective synth after fusion's residual
-   lift, ``max(blend, 0.65 * residual + 0.35 * blend)``.
+   lift, ``max(blend, w * residual + (1 - w) * blend)``
+   at the pipeline's configured weight ``w`` (0 since
+   ADR-037 adopted weight 0; the historical lift was
+   0.65).
 
 The fuse-row components replicate ``FusionEngine``'s
 effective-synth arithmetic from the acoustic scores the
@@ -270,8 +273,17 @@ def _pipeline_stage(audio: np.ndarray, sr: int, scorer) -> Tuple[List[FuseRow], 
                 if last_acoustic is not None
                 else 0.0
             )
+            # ADR-037: replicate at the pipeline's
+            # configured weight, not the historical
+            # 0.65, so the cross-check stays exact
+            # whatever weight the pipeline runs.
+            w = pipe.fusion.residual_lift_weight
             effective = float(
-                np.clip(max(blend, 0.65 * residual + 0.35 * blend), 0.0, 1.0)
+                np.clip(
+                    max(blend, w * residual + (1.0 - w) * blend),
+                    0.0,
+                    1.0,
+                )
             )
             reported = float(event.risk.acoustic_synth_prob)
             max_diff = max(max_diff, abs(effective - reported))

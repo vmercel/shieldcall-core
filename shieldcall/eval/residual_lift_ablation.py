@@ -48,6 +48,15 @@ the clip-level medians: per-speaker medians first,
 then the median across speakers, so a separation
 driven by a few speakers is visible. The registered
 verdict still comes from the clip-level medians.
+The test was met there, and ADR-037 adopted weight
+0 as the production default.
+
+Since adoption, the decomposition's effective values
+already exclude the lift, so lift-on rows are
+computed here from each row's blend and residual cue
+at the historical weight. That keeps the comparison
+identical to the pre-adoption one and re-runnable on
+any future corpus, including a real-spoof one.
 """
 
 from __future__ import annotations
@@ -57,6 +66,11 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence
 
 from .percept_amplification import ClipDecomposition
+
+# The pre-adoption lift weight (ADR-035). Lift-on rows
+# are computed at this weight explicitly (ADR-037), so
+# the ablation does not depend on the pipeline default.
+HISTORICAL_LIFT_WEIGHT = 0.65
 
 
 @dataclass(frozen=True)
@@ -121,21 +135,35 @@ def _median(values: Sequence[Optional[float]]) -> Optional[float]:
     return float(statistics.median(present))
 
 
+def _lift_on(row) -> float:
+    """Effective synth at the historical lift weight."""
+    w = HISTORICAL_LIFT_WEIGHT
+    return min(
+        max(row.blend, w * row.residual_cue + (1.0 - w) * row.blend),
+        1.0,
+    )
+
+
 def _clip_values(clip: ClipDecomposition):
     """(first, median, max) effective synth, lift on and off.
 
-    Lift off means the effective synth is the peak
-    blend on every speech row. The maximum row is
-    re-selected under each condition, because removing
-    the lift can move which row is largest.
+    Lift on is computed at the historical weight from
+    each row's blend and residual cue (ADR-037), not
+    read from the row's effective value, which
+    excludes the lift since adoption. Lift off means
+    the effective synth is the peak blend on every
+    speech row. The maximum row is re-selected under
+    each condition, because removing the lift can move
+    which row is largest.
     """
     rows = clip.speech_rows
     if not rows:
         return (None, None, None), (None, None, None)
+    on_values = [_lift_on(row) for row in rows]
     on = (
-        rows[0].effective,
-        float(statistics.median(row.effective for row in rows)),
-        max(row.effective for row in rows),
+        on_values[0],
+        float(statistics.median(on_values)),
+        max(on_values),
     )
     off = (
         rows[0].blend,

@@ -44,12 +44,12 @@ class PipelineConfig:
     high_risk_threshold: float = 0.62
     use_conformal: bool = True
     # ADR-035 ablation knob, forwarded to FusionEngine.
-    # The default is the historical residual lift;
-    # 0.0 removes the residual cue's second entry for
-    # measurement. Production keeps the default until
-    # the ADR-035 acceptance test passes on a larger
-    # or real-spoof corpus.
-    residual_lift_weight: float = 0.65
+    # ADR-037 adopted 0.0 as the default after the
+    # ADR-035 acceptance test passed on the larger
+    # held-out corpus (ADR-036): the residual cue
+    # counts once, inside the frame score. Set 0.65
+    # explicitly for the historical lift.
+    residual_lift_weight: float = 0.0
     channel: Optional[ChannelConfig] = None
     fuse_every_n_frames: int = 5
     # Shadow wiring (ADR-018): the cascade and the factorial

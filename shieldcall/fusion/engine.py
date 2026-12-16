@@ -71,7 +71,7 @@ class FusionEngine:
         high_risk_threshold: float = 0.62,
         history_len: int = 40,
         coactivation_window: int = 15,
-        residual_lift_weight: float = 0.65,
+        residual_lift_weight: float = 0.0,
         use_conformal: bool = True,
         conformal_alpha: float = 0.1,
     ):
@@ -80,12 +80,12 @@ class FusionEngine:
         self.suspicious_threshold = suspicious_threshold
         self.high_risk_threshold = high_risk_threshold
         self.coactivation_window = coactivation_window
-        # ADR-035: weight of the residual cue's second
-        # entry into the effective synth score. The
-        # default 0.65 is the historical behaviour,
-        # unchanged. 0.0 removes the double entry (the
-        # cue still counts once, inside the frame score)
-        # for ablation; no other value is adopted.
+        # ADR-035/037: weight of the residual cue's
+        # second entry into the effective synth score.
+        # The adopted default is 0.0: the cue counts
+        # exactly once, inside the frame score. The
+        # historical 0.65 lift stays available as an
+        # explicit argument for comparison and rollback.
         if not 0.0 <= residual_lift_weight <= 1.0:
             raise ValueError(
                 "residual_lift_weight must be in [0, 1], "
