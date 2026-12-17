@@ -6,7 +6,7 @@ hand-typed regime strings. Likelihoods in the agent remain heuristic.
 
 from __future__ import annotations
 
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -38,9 +38,17 @@ def run_pipeline_agent(
     *,
     acoustic_scorer=None,
     chunk_ms: float = 250.0,
+    residual_lift_weight: Optional[float] = None,
 ) -> Tuple[DefenseAgent, List[Action]]:
     asr = ScheduledTranscriptASR(_script_schedule(script, len(audio) / float(sr)))
-    pipe = ShieldCallPipeline(PipelineConfig(channel=None, fuse_every_n_frames=10), asr=asr)
+    # ADR-038: None means the production default from
+    # PipelineConfig (0.0 since ADR-037). An explicit
+    # value, such as the historical 0.65, is forwarded
+    # and validated by FusionEngine.
+    config = PipelineConfig(channel=None, fuse_every_n_frames=10)
+    if residual_lift_weight is not None:
+        config.residual_lift_weight = residual_lift_weight
+    pipe = ShieldCallPipeline(config, asr=asr)
     if acoustic_scorer is not None:
         pipe.acoustic = acoustic_scorer
     agent = DefenseAgent()
@@ -112,6 +120,7 @@ def compare_closed_loop(
     *,
     n_per_class: int = 5,
     acoustic_scorer=None,
+    residual_lift_weight: Optional[float] = None,
 ) -> Dict[str, Dict[str, dict]]:
     """Map scripts+audio to hypotheses and score agent vs threshold."""
     scripts = independent_scripts()
@@ -148,7 +157,10 @@ def compare_closed_loop(
             audio, sr = _bona(k)
             if kind == "spoof":
                 audio = _spoof(k, sr)
-            ag, acts = run_pipeline_agent(audio, sr, script, acoustic_scorer=acoustic_scorer)
+            ag, acts = run_pipeline_agent(
+                audio, sr, script, acoustic_scorer=acoustic_scorer,
+                residual_lift_weight=residual_lift_weight,
+            )
             agent_runs.append(acts or [Action.MONITOR])
             thr_runs.append(_threshold_from_agent(ag))
         am = _metrics(h, agent_runs)

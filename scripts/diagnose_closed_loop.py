@@ -29,6 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from shieldcall.eval.closed_loop_diagnosis import (  # noqa: E402
+    compare_lift_weights,
     diagnose_closed_loop,
     scorer_separation,
     summarize,
@@ -39,6 +40,15 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--n-per-class", type=int, default=5)
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument(
+        "--compare-lift",
+        action="store_true",
+        help=(
+            "also run the ADR-038 paired comparison: "
+            "historical lift weight 0.65 against the "
+            "adopted weight 0 on identical inputs"
+        ),
+    )
     args = parser.parse_args(argv)
 
     if args.n_per_class < 1:
@@ -71,11 +81,22 @@ def main(argv=None) -> int:
         acoustic_scorer=scorer,
     )
     summary = summarize(diagnosis)
+    comparison = None
+    if args.compare_lift:
+        comparison = compare_lift_weights(
+            test,
+            test_spoof["lpc"],
+            n_per_class=args.n_per_class,
+            acoustic_scorer=scorer,
+        )
     separation = scorer_separation(test, test_spoof["lpc"], scorer)
     report = {
         "diagnosis": diagnosis.to_dict(),
         "summary": summary.to_dict(),
         "scorer_separation": separation.to_dict(),
+        "lift_comparison": (
+            comparison.to_dict() if comparison is not None else None
+        ),
         "scorer": "acoustic_protocol LPC, 8 train / 8 test speakers, seed 0",
         "spoof": "LPC vocoder; bona fide clips are Mini LibriSpeech dev-clean-2",
         "note": (
@@ -98,6 +119,18 @@ def main(argv=None) -> int:
             f"challenge {row.median_synth_at_challenge}",
             file=sys.stderr,
         )
+    if comparison is not None:
+        for label, arm in (
+            ("historical lift 0.65", comparison.historical),
+            ("adopted weight 0", comparison.adopted),
+        ):
+            print(
+                f"{label}: challenged {arm.challenged_total}/"
+                f"{arm.runs_total}, on first speech step "
+                f"{arm.challenged_on_first_speech_step}, within two "
+                f"speech steps {arm.challenged_within_two_speech_steps}",
+                file=sys.stderr,
+            )
     return 0
 
 

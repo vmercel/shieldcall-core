@@ -159,3 +159,74 @@ def test_diagnosis_counts_agree_with_measurement_on_synthetic_clips():
     # measurement challenge counts on the same inputs.
     for hypothesis, row in measurement.rows["agent"].items():
         assert summary.by_hypothesis[hypothesis].challenged_k == row.challenge_k
+
+
+def test_default_diagnosis_matches_explicit_adopted_weight():
+    # ADR-038: None means the production default, which
+    # ADR-037 set to weight 0.
+    clips = _clips()
+    default = diagnose_closed_loop(clips, [], n_per_class=1)
+    explicit = diagnose_closed_loop(
+        clips, [], n_per_class=1, residual_lift_weight=0.0
+    )
+    for default_run, explicit_run in zip(default.runs, explicit.runs):
+        assert default_run.hypothesis == explicit_run.hypothesis
+        assert default_run.first_challenge_step == (
+            explicit_run.first_challenge_step
+        )
+        assert default_run.max_synth == pytest.approx(explicit_run.max_synth)
+
+
+def test_compare_lift_weights_reports_both_arms_paired():
+    from shieldcall.eval.closed_loop_diagnosis import compare_lift_weights
+
+    comparison = compare_lift_weights(_clips(), [], n_per_class=1)
+    assert comparison.historical.residual_lift_weight == pytest.approx(0.65)
+    assert comparison.adopted.residual_lift_weight == 0.0
+    for arm in (comparison.historical, comparison.adopted):
+        assert arm.runs_total == 4
+        assert 0 <= arm.challenged_total <= 4
+        assert (
+            arm.challenged_on_first_speech_step
+            <= arm.challenged_within_two_speech_steps
+            <= arm.challenged_total
+        )
+    assert set(comparison.challenged_delta_by_hypothesis) == {
+        "benign",
+        "social_engineering",
+        "synthetic_full",
+        "handoff",
+    }
+    for hypothesis, delta in comparison.challenged_delta_by_hypothesis.items():
+        assert delta == (
+            comparison.adopted.summary.by_hypothesis[hypothesis].challenged_k
+            - comparison.historical.summary.by_hypothesis[
+                hypothesis
+            ].challenged_k
+        )
+    # The report shape carries both arms.
+    report = comparison.to_dict()
+    assert report["historical"]["residual_lift_weight"] == pytest.approx(0.65)
+    assert report["adopted"]["residual_lift_weight"] == 0.0
+
+
+def test_historical_lift_never_lowers_paired_max_synth():
+    # The lift is a max against the blend, so on paired
+    # runs it can only raise the percept.
+    clips = _clips()
+    historical = diagnose_closed_loop(
+        clips, [], n_per_class=1, residual_lift_weight=0.65
+    )
+    adopted = diagnose_closed_loop(
+        clips, [], n_per_class=1, residual_lift_weight=0.0
+    )
+    for historical_run, adopted_run in zip(historical.runs, adopted.runs):
+        assert historical_run.hypothesis == adopted_run.hypothesis
+        assert historical_run.max_synth >= adopted_run.max_synth - 1e-9
+
+
+def test_out_of_range_lift_weight_refused_through_diagnosis():
+    with pytest.raises(ValueError):
+        diagnose_closed_loop(
+            _clips(), [], n_per_class=1, residual_lift_weight=1.5
+        )

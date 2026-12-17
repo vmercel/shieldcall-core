@@ -41,6 +41,7 @@ from .agent_closed_loop import run_pipeline_agent
 from .corpora.independent_scripts import independent_scripts
 from .corpora.vishing_scripts import CallScript
 from .protocols import score_acoustic_clip
+from .residual_lift_ablation import HISTORICAL_LIFT_WEIGHT
 from .speech_data import SpeechClip
 
 
@@ -199,6 +200,7 @@ def diagnose_closed_loop(
     *,
     n_per_class: int = 5,
     acoustic_scorer=None,
+    residual_lift_weight: Optional[float] = None,
 ) -> ClosedLoopDiagnosis:
     """Trace the closed-loop runs step by step.
 
@@ -248,7 +250,11 @@ def diagnose_closed_loop(
             if kind == "spoof":
                 audio = _spoof(k, sr)
             agent, _actions = run_pipeline_agent(
-                audio, sr, script, acoustic_scorer=acoustic_scorer
+                audio,
+                sr,
+                script,
+                acoustic_scorer=acoustic_scorer,
+                residual_lift_weight=residual_lift_weight,
             )
             runs.append(_trace_from_agent(agent, hypothesis.value, kind, script))
     return ClosedLoopDiagnosis(runs=tuple(runs), n_per_class=n_per_class)
@@ -449,4 +455,148 @@ def scorer_separation(
         spoof_median=_median(spoof_scores),
         bona_above_half=sum(1 for s in bona_scores if s > 0.5),
         spoof_above_half=sum(1 for s in spoof_scores if s > 0.5),
+    )
+
+
+@dataclass(frozen=True)
+class LiftArmSummary:
+    """One arm of the ADR-038 paired lift comparison."""
+
+    residual_lift_weight: float
+    summary: DiagnosisSummary
+    challenged_on_first_speech_step: int
+    challenged_within_two_speech_steps: int
+    challenged_total: int
+    runs_total: int
+    median_speech_steps_to_challenge: Optional[float] = None
+    median_first_speech_synth: Optional[float] = None
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "residual_lift_weight": self.residual_lift_weight,
+            "summary": self.summary.to_dict(),
+            "challenged_on_first_speech_step": self.challenged_on_first_speech_step,
+            "challenged_within_two_speech_steps": self.challenged_within_two_speech_steps,
+            "challenged_total": self.challenged_total,
+            "runs_total": self.runs_total,
+            "median_speech_steps_to_challenge": (
+                self.median_speech_steps_to_challenge
+            ),
+            "median_first_speech_synth": self.median_first_speech_synth,
+        }
+
+
+@dataclass(frozen=True)
+class LiftComparison:
+    """Historical lift against adopted weight, paired (ADR-038).
+
+    Both arms run identical clips, scripts, and scorer;
+    the only difference is ``residual_lift_weight``.
+    ``challenged_on_first_speech_step`` counts runs
+    whose first challenge is decided on the first
+    speech percept (the first step with synth > 0;
+    leading silence steps score 0.0), the operational
+    form of the ADR-033 one-step belief flip.
+    """
+
+    historical: LiftArmSummary
+    adopted: LiftArmSummary
+    challenged_delta_by_hypothesis: Dict[str, int] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "historical": self.historical.to_dict(),
+            "adopted": self.adopted.to_dict(),
+            "challenged_delta_by_hypothesis": dict(
+                self.challenged_delta_by_hypothesis
+            ),
+        }
+
+
+def _first_speech_step(run: RunTrace) -> Optional[int]:
+    """First step carrying a speech percept (synth > 0).
+
+    Leading steps score synth 0.0 on silence, so the
+    ADR-033 one-step flip is counted from the first
+    speech percept, not from step 0.
+    """
+    for step in run.steps:
+        if step.synth > 0.0:
+            return step.step
+    return None
+
+
+def _lift_arm(weight: float, diagnosis: ClosedLoopDiagnosis) -> LiftArmSummary:
+    offsets = []
+    first_speech_synths = []
+    challenged_total = 0
+    for run in diagnosis.runs:
+        first_speech = _first_speech_step(run)
+        if first_speech is not None:
+            first_speech_synths.append(run.steps[first_speech].synth)
+        if run.first_challenge_step is not None:
+            challenged_total += 1
+            if first_speech is not None:
+                offsets.append(run.first_challenge_step - first_speech)
+    return LiftArmSummary(
+        residual_lift_weight=weight,
+        summary=summarize(diagnosis),
+        challenged_on_first_speech_step=sum(1 for o in offsets if o == 0),
+        challenged_within_two_speech_steps=sum(1 for o in offsets if o <= 1),
+        challenged_total=challenged_total,
+        runs_total=len(diagnosis.runs),
+        median_speech_steps_to_challenge=_median(
+            [o + 1 for o in offsets]
+        ),
+        median_first_speech_synth=_median(first_speech_synths),
+    )
+
+
+def compare_lift_weights(
+    bona: Sequence[SpeechClip],
+    spoof: Sequence[np.ndarray],
+    *,
+    n_per_class: int = 5,
+    acoustic_scorer=None,
+    historical_weight: float = HISTORICAL_LIFT_WEIGHT,
+    adopted_weight: float = 0.0,
+) -> LiftComparison:
+    """Run the closed loop at both lift weights, paired (ADR-038).
+
+    Measurement only: no criterion is judged and no
+    default moves. The historical arm puts the
+    pre-ADR-037 lift back so the ADR-033 shape must
+    reproduce there before the adopted arm is read.
+    """
+    historical = _lift_arm(
+        historical_weight,
+        diagnose_closed_loop(
+            bona,
+            spoof,
+            n_per_class=n_per_class,
+            acoustic_scorer=acoustic_scorer,
+            residual_lift_weight=historical_weight,
+        ),
+    )
+    adopted = _lift_arm(
+        adopted_weight,
+        diagnose_closed_loop(
+            bona,
+            spoof,
+            n_per_class=n_per_class,
+            acoustic_scorer=acoustic_scorer,
+            residual_lift_weight=adopted_weight,
+        ),
+    )
+    delta = {
+        hypothesis: (
+            adopted.summary.by_hypothesis[hypothesis].challenged_k
+            - historical.summary.by_hypothesis[hypothesis].challenged_k
+        )
+        for hypothesis in historical.summary.by_hypothesis
+    }
+    return LiftComparison(
+        historical=historical,
+        adopted=adopted,
+        challenged_delta_by_hypothesis=delta,
     )
