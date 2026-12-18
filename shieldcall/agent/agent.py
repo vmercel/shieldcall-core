@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from ..fusion.engine import FusedRisk
-from .belief import Belief, Perception, update
+from .belief import Belief, Perception, check_likelihood_exponent, update
 from .hypotheses import Action, Hypothesis
 from .planner import Plan, select_action
 from .tools import ToolResult, Toolbelt
@@ -31,8 +31,16 @@ class Decision:
 class DefenseAgent:
     """One agent per call."""
 
-    def __init__(self, max_challenges: int = 1):
+    def __init__(
+        self, max_challenges: int = 1, likelihood_exponent: float = 1.0
+    ):
         self.max_challenges = max_challenges
+        # ADR-039: validated here so an out-of-range
+        # exponent fails before any percept is scored.
+        # The default 1.0 is production behaviour.
+        self.likelihood_exponent = check_likelihood_exponent(
+            likelihood_exponent
+        )
         self.belief = Belief()
         self.tools = Toolbelt()
         self.challenges_used = 0
@@ -63,7 +71,11 @@ class DefenseAgent:
     def step(self, perc: Perception, *, transcript: str = "") -> Decision:
         # Privacy contract: belief update never sees transcript or waveform.
         # ``transcript`` is consumed only by the challenge tool after a decision.
-        self.belief = update(self.belief, perc)
+        self.belief = update(
+            self.belief,
+            perc,
+            likelihood_exponent=self.likelihood_exponent,
+        )
         plan = select_action(
             self.belief,
             challenges_used=self.challenges_used,

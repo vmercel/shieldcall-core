@@ -80,9 +80,49 @@ def likelihoods(perc: Perception) -> Dict[Hypothesis, float]:
     }
 
 
-def update(belief: Belief, perc: Perception, inertia: float = 0.65) -> Belief:
-    """Multiply current belief by likelihood, mix with inertia, renormalize."""
+def check_likelihood_exponent(likelihood_exponent: float) -> float:
+    """Validate a likelihood exponent (ADR-039).
+
+    Alpha must lie in (0, 1]: above 1 would sharpen the
+    likelihoods, which no evidence here supports, and
+    0 is not a no-op in this update formula (it would
+    pull the belief toward the inertia mix), so both
+    are refused rather than silently accepted.
+    """
+    alpha = float(likelihood_exponent)
+    if not 0.0 < alpha <= 1.0:
+        raise ValueError(
+            "likelihood_exponent must be in (0, 1], "
+            f"got {likelihood_exponent!r}"
+        )
+    return alpha
+
+
+def update(
+    belief: Belief,
+    perc: Perception,
+    inertia: float = 0.65,
+    likelihood_exponent: float = 1.0,
+) -> Belief:
+    """Multiply current belief by likelihood, mix with inertia, renormalize.
+
+    ``likelihood_exponent`` (ADR-039) tempers the
+    likelihood: ``like[h] ** alpha`` replaces
+    ``like[h]`` at both places it enters the update,
+    so alpha scales the log-likelihood-ratio each
+    percept contributes. The default 1.0 is the
+    historical behaviour bit for bit. Successive
+    percepts on the closed-loop path share most of
+    their frames, so treating each as independent
+    evidence at full strength counts the same audio
+    again at every step; alpha below 1 is the
+    candidate correction, judged on challenged
+    counts before any default moves.
+    """
+    alpha = check_likelihood_exponent(likelihood_exponent)
     like = likelihoods(perc)
+    if alpha != 1.0:
+        like = {h: like[h] ** alpha for h in ALL}
     raw: Dict[Hypothesis, float] = {}
     for h in ALL:
         raw[h] = (inertia * belief.p[h] + (1 - inertia) * like[h]) * like[h]

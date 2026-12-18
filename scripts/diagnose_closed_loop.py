@@ -29,6 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from shieldcall.eval.closed_loop_diagnosis import (  # noqa: E402
+    compare_likelihood_exponents,
     compare_lift_weights,
     diagnose_closed_loop,
     scorer_separation,
@@ -47,6 +48,17 @@ def main(argv=None) -> int:
             "also run the ADR-038 paired comparison: "
             "historical lift weight 0.65 against the "
             "adopted weight 0 on identical inputs"
+        ),
+    )
+    parser.add_argument(
+        "--compare-likelihood",
+        action="store_true",
+        help=(
+            "also run the ADR-039 paired comparison: "
+            "full likelihood (exponent 1.0) against "
+            "square-root tempering (exponent 0.5) on "
+            "identical inputs, judged on challenged "
+            "counts"
         ),
     )
     args = parser.parse_args(argv)
@@ -89,6 +101,14 @@ def main(argv=None) -> int:
             n_per_class=args.n_per_class,
             acoustic_scorer=scorer,
         )
+    tempering = None
+    if args.compare_likelihood:
+        tempering = compare_likelihood_exponents(
+            test,
+            test_spoof["lpc"],
+            n_per_class=args.n_per_class,
+            acoustic_scorer=scorer,
+        )
     separation = scorer_separation(test, test_spoof["lpc"], scorer)
     report = {
         "diagnosis": diagnosis.to_dict(),
@@ -96,6 +116,9 @@ def main(argv=None) -> int:
         "scorer_separation": separation.to_dict(),
         "lift_comparison": (
             comparison.to_dict() if comparison is not None else None
+        ),
+        "tempering_comparison": (
+            tempering.to_dict() if tempering is not None else None
         ),
         "scorer": "acoustic_protocol LPC, 8 train / 8 test speakers, seed 0",
         "spoof": "LPC vocoder; bona fide clips are Mini LibriSpeech dev-clean-2",
@@ -131,6 +154,27 @@ def main(argv=None) -> int:
                 f"speech steps {arm.challenged_within_two_speech_steps}",
                 file=sys.stderr,
             )
+    if tempering is not None:
+        for label, arm in (
+            ("full likelihood 1.0", tempering.baseline),
+            ("tempered 0.5", tempering.candidate),
+        ):
+            print(
+                f"{label}: challenged {arm.challenged_total}/"
+                f"{arm.runs_total}, human-voice "
+                f"{arm.human_challenged}/{arm.human_runs}, "
+                f"machine-voice {arm.machine_challenged}/"
+                f"{arm.machine_runs}, median speech steps to "
+                f"challenge {arm.median_speech_steps_to_challenge}",
+                file=sys.stderr,
+            )
+        print(
+            "ADR-039 acceptance test met: "
+            f"{tempering.verdict.met} "
+            f"(paired percepts identical: "
+            f"{tempering.paired_max_synth_identical})",
+            file=sys.stderr,
+        )
     return 0
 
 

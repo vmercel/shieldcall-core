@@ -201,6 +201,7 @@ def diagnose_closed_loop(
     n_per_class: int = 5,
     acoustic_scorer=None,
     residual_lift_weight: Optional[float] = None,
+    likelihood_exponent: float = 1.0,
 ) -> ClosedLoopDiagnosis:
     """Trace the closed-loop runs step by step.
 
@@ -255,6 +256,7 @@ def diagnose_closed_loop(
                 script,
                 acoustic_scorer=acoustic_scorer,
                 residual_lift_weight=residual_lift_weight,
+                likelihood_exponent=likelihood_exponent,
             )
             runs.append(_trace_from_agent(agent, hypothesis.value, kind, script))
     return ClosedLoopDiagnosis(runs=tuple(runs), n_per_class=n_per_class)
@@ -598,5 +600,232 @@ def compare_lift_weights(
     return LiftComparison(
         historical=historical,
         adopted=adopted,
+        challenged_delta_by_hypothesis=delta,
+    )
+
+
+# ADR-039: likelihood tempering, judged on counts.
+# The candidate exponent is stated in the ADR before
+# measurement; no sweep is run on this corpus.
+CANDIDATE_LIKELIHOOD_EXPONENT = 0.5
+HUMAN_VOICE_HYPOTHESES = ("benign", "social_engineering")
+MACHINE_VOICE_HYPOTHESES = ("synthetic_full", "handoff")
+
+
+@dataclass(frozen=True)
+class TemperingArmSummary:
+    """One arm of the ADR-039 paired tempering comparison."""
+
+    likelihood_exponent: float
+    summary: DiagnosisSummary
+    human_challenged: int
+    human_runs: int
+    machine_challenged: int
+    machine_runs: int
+    challenged_total: int
+    runs_total: int
+    median_speech_steps_to_challenge: Optional[float] = None
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "likelihood_exponent": self.likelihood_exponent,
+            "summary": self.summary.to_dict(),
+            "human_challenged": self.human_challenged,
+            "human_runs": self.human_runs,
+            "machine_challenged": self.machine_challenged,
+            "machine_runs": self.machine_runs,
+            "challenged_total": self.challenged_total,
+            "runs_total": self.runs_total,
+            "median_speech_steps_to_challenge": (
+                self.median_speech_steps_to_challenge
+            ),
+        }
+
+
+@dataclass(frozen=True)
+class TemperingVerdict:
+    """The ADR-039 pre-registered acceptance test.
+
+    Met only when the human-voice challenged count
+    strictly falls, the machine-voice challenged
+    count does not fall, and the paired per-run
+    maximum synth is identical across arms. A pure
+    delay at unchanged counts is not met: ADR-038
+    required this test to be judged on challenged
+    counts, not challenge timing.
+    """
+
+    human_challenged_falls: bool
+    machine_challenged_holds: bool
+    paired_percepts_identical: bool
+
+    @property
+    def met(self) -> bool:
+        return (
+            self.human_challenged_falls
+            and self.machine_challenged_holds
+            and self.paired_percepts_identical
+        )
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "human_challenged_falls": self.human_challenged_falls,
+            "machine_challenged_holds": self.machine_challenged_holds,
+            "paired_percepts_identical": self.paired_percepts_identical,
+            "met": self.met,
+        }
+
+
+def judge_tempering(
+    baseline: TemperingArmSummary,
+    candidate: TemperingArmSummary,
+    paired_percepts_identical: bool,
+) -> TemperingVerdict:
+    """Judge the ADR-039 test from the two arms' counts."""
+    return TemperingVerdict(
+        human_challenged_falls=(
+            candidate.human_challenged < baseline.human_challenged
+        ),
+        machine_challenged_holds=(
+            candidate.machine_challenged >= baseline.machine_challenged
+        ),
+        paired_percepts_identical=bool(paired_percepts_identical),
+    )
+
+
+@dataclass(frozen=True)
+class TemperingComparison:
+    """Full likelihood against tempered, paired (ADR-039).
+
+    Both arms run identical clips, scripts, and
+    scorer; the only difference is the belief
+    update's ``likelihood_exponent``. The pipeline
+    is untouched by the exponent, so the per-run
+    maximum synth must match across arms, and
+    ``paired_max_synth_identical`` records that
+    check. No default moves here whatever the
+    verdict: adoption is a separate decision.
+    """
+
+    baseline: TemperingArmSummary
+    candidate: TemperingArmSummary
+    paired_max_synth_identical: bool
+    verdict: TemperingVerdict
+    challenged_delta_by_hypothesis: Dict[str, int] = field(
+        default_factory=dict
+    )
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "baseline": self.baseline.to_dict(),
+            "candidate": self.candidate.to_dict(),
+            "paired_max_synth_identical": (
+                self.paired_max_synth_identical
+            ),
+            "verdict": self.verdict.to_dict(),
+            "challenged_delta_by_hypothesis": dict(
+                self.challenged_delta_by_hypothesis
+            ),
+        }
+
+
+def _tempering_arm(
+    exponent: float, diagnosis: ClosedLoopDiagnosis
+) -> TemperingArmSummary:
+    offsets = []
+    for run in diagnosis.runs:
+        first_speech = _first_speech_step(run)
+        if run.first_challenge_step is not None and first_speech is not None:
+            offsets.append(run.first_challenge_step - first_speech)
+    summary = summarize(diagnosis)
+
+    def _counts(hypotheses: Tuple[str, ...]) -> Tuple[int, int]:
+        challenged = sum(
+            summary.by_hypothesis[h].challenged_k
+            for h in hypotheses
+            if h in summary.by_hypothesis
+        )
+        runs = sum(
+            summary.by_hypothesis[h].n
+            for h in hypotheses
+            if h in summary.by_hypothesis
+        )
+        return challenged, runs
+
+    human_challenged, human_runs = _counts(HUMAN_VOICE_HYPOTHESES)
+    machine_challenged, machine_runs = _counts(MACHINE_VOICE_HYPOTHESES)
+    return TemperingArmSummary(
+        likelihood_exponent=exponent,
+        summary=summary,
+        human_challenged=human_challenged,
+        human_runs=human_runs,
+        machine_challenged=machine_challenged,
+        machine_runs=machine_runs,
+        challenged_total=sum(
+            row.challenged_k for row in summary.by_hypothesis.values()
+        ),
+        runs_total=len(diagnosis.runs),
+        median_speech_steps_to_challenge=_median(
+            [o + 1 for o in offsets]
+        ),
+    )
+
+
+def compare_likelihood_exponents(
+    bona: Sequence[SpeechClip],
+    spoof: Sequence[np.ndarray],
+    *,
+    n_per_class: int = 5,
+    acoustic_scorer=None,
+    baseline_exponent: float = 1.0,
+    candidate_exponent: float = CANDIDATE_LIKELIHOOD_EXPONENT,
+) -> TemperingComparison:
+    """Run the closed loop at both exponents, paired (ADR-039).
+
+    The verdict is the pre-registered test from the
+    ADR: human-voice challenged count strictly
+    falls, machine-voice challenged count does not
+    fall, paired percepts identical. Timing is
+    reported on each arm and judged nowhere.
+    """
+    baseline_diagnosis = diagnose_closed_loop(
+        bona,
+        spoof,
+        n_per_class=n_per_class,
+        acoustic_scorer=acoustic_scorer,
+        likelihood_exponent=baseline_exponent,
+    )
+    candidate_diagnosis = diagnose_closed_loop(
+        bona,
+        spoof,
+        n_per_class=n_per_class,
+        acoustic_scorer=acoustic_scorer,
+        likelihood_exponent=candidate_exponent,
+    )
+    paired_identical = len(baseline_diagnosis.runs) == len(
+        candidate_diagnosis.runs
+    ) and all(
+        base.hypothesis == cand.hypothesis
+        and base.max_synth is not None
+        and cand.max_synth is not None
+        and abs(base.max_synth - cand.max_synth) < 1e-12
+        for base, cand in zip(
+            baseline_diagnosis.runs, candidate_diagnosis.runs
+        )
+    )
+    baseline = _tempering_arm(baseline_exponent, baseline_diagnosis)
+    candidate = _tempering_arm(candidate_exponent, candidate_diagnosis)
+    delta = {
+        hypothesis: (
+            candidate.summary.by_hypothesis[hypothesis].challenged_k
+            - baseline.summary.by_hypothesis[hypothesis].challenged_k
+        )
+        for hypothesis in baseline.summary.by_hypothesis
+    }
+    return TemperingComparison(
+        baseline=baseline,
+        candidate=candidate,
+        paired_max_synth_identical=paired_identical,
+        verdict=judge_tempering(baseline, candidate, paired_identical),
         challenged_delta_by_hypothesis=delta,
     )

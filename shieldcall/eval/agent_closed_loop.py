@@ -39,6 +39,7 @@ def run_pipeline_agent(
     acoustic_scorer=None,
     chunk_ms: float = 250.0,
     residual_lift_weight: Optional[float] = None,
+    likelihood_exponent: float = 1.0,
 ) -> Tuple[DefenseAgent, List[Action]]:
     asr = ScheduledTranscriptASR(_script_schedule(script, len(audio) / float(sr)))
     # ADR-038: None means the production default from
@@ -51,7 +52,11 @@ def run_pipeline_agent(
     pipe = ShieldCallPipeline(config, asr=asr)
     if acoustic_scorer is not None:
         pipe.acoustic = acoustic_scorer
-    agent = DefenseAgent()
+    # ADR-039: the exponent reaches the agent only;
+    # the pipeline and its percepts are untouched, so
+    # paired arms differ in the belief update alone.
+    # DefenseAgent validates the range.
+    agent = DefenseAgent(likelihood_exponent=likelihood_exponent)
     actions: List[Action] = []
     for ev in pipe.stream(audio, sr, chunk_ms=chunk_ms):
         if ev.risk is None:
@@ -121,6 +126,7 @@ def compare_closed_loop(
     n_per_class: int = 5,
     acoustic_scorer=None,
     residual_lift_weight: Optional[float] = None,
+    likelihood_exponent: float = 1.0,
 ) -> Dict[str, Dict[str, dict]]:
     """Map scripts+audio to hypotheses and score agent vs threshold."""
     scripts = independent_scripts()
@@ -160,6 +166,7 @@ def compare_closed_loop(
             ag, acts = run_pipeline_agent(
                 audio, sr, script, acoustic_scorer=acoustic_scorer,
                 residual_lift_weight=residual_lift_weight,
+                likelihood_exponent=likelihood_exponent,
             )
             agent_runs.append(acts or [Action.MONITOR])
             thr_runs.append(_threshold_from_agent(ag))

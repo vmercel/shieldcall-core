@@ -230,3 +230,125 @@ def test_out_of_range_lift_weight_refused_through_diagnosis():
         diagnose_closed_loop(
             _clips(), [], n_per_class=1, residual_lift_weight=1.5
         )
+
+
+
+def test_default_diagnosis_matches_explicit_full_likelihood():
+    # ADR-039: the default exponent is 1.0, production
+    # behaviour, so an explicit 1.0 must match exactly.
+    clips = _clips()
+    default = diagnose_closed_loop(clips, [], n_per_class=1)
+    explicit = diagnose_closed_loop(
+        clips, [], n_per_class=1, likelihood_exponent=1.0
+    )
+    for default_run, explicit_run in zip(default.runs, explicit.runs):
+        assert default_run.hypothesis == explicit_run.hypothesis
+        assert default_run.first_challenge_step == (
+            explicit_run.first_challenge_step
+        )
+        assert default_run.max_synth == pytest.approx(explicit_run.max_synth)
+        for default_step, explicit_step in zip(
+            default_run.steps, explicit_run.steps
+        ):
+            assert default_step.belief == pytest.approx(explicit_step.belief)
+
+
+def test_tempered_update_moves_belief_less_than_full_update():
+    from shieldcall.agent.belief import Belief, Perception, update
+    from shieldcall.agent.hypotheses import Hypothesis
+
+    perc = Perception(timestamp_sec=0.0, synth=0.9, fraud=0.0)
+    full = update(Belief(), perc, likelihood_exponent=1.0)
+    tempered = update(Belief(), perc, likelihood_exponent=0.5)
+    prior = Belief().p[Hypothesis.SYNTHETIC_FULL]
+    assert prior < tempered.p[Hypothesis.SYNTHETIC_FULL]
+    assert (
+        tempered.p[Hypothesis.SYNTHETIC_FULL]
+        < full.p[Hypothesis.SYNTHETIC_FULL]
+    )
+    assert sum(tempered.p.values()) == pytest.approx(1.0)
+
+
+def test_out_of_range_exponent_refused():
+    from shieldcall.agent.agent import DefenseAgent
+    from shieldcall.agent.belief import Belief, Perception, update
+
+    for bad in (0.0, -0.5, 1.5):
+        with pytest.raises(ValueError):
+            update(Belief(), Perception(timestamp_sec=0.0), likelihood_exponent=bad)
+        with pytest.raises(ValueError):
+            DefenseAgent(likelihood_exponent=bad)
+        with pytest.raises(ValueError):
+            diagnose_closed_loop(
+                _clips(), [], n_per_class=1, likelihood_exponent=bad
+            )
+
+
+def _tempering_arm(human: int, machine: int):
+    from shieldcall.eval.closed_loop_diagnosis import (
+        DiagnosisSummary,
+        TemperingArmSummary,
+    )
+
+    return TemperingArmSummary(
+        likelihood_exponent=1.0,
+        summary=DiagnosisSummary(),
+        human_challenged=human,
+        human_runs=10,
+        machine_challenged=machine,
+        machine_runs=10,
+        challenged_total=human + machine,
+        runs_total=20,
+    )
+
+
+def test_judge_tempering_requires_count_fall_not_delay():
+    from shieldcall.eval.closed_loop_diagnosis import judge_tempering
+
+    baseline = _tempering_arm(human=10, machine=9)
+    # Strict human fall, machine holds, percepts paired: met.
+    assert judge_tempering(baseline, _tempering_arm(7, 9), True).met
+    assert judge_tempering(baseline, _tempering_arm(7, 10), True).met
+    # Unchanged counts (a pure delay) are not met.
+    verdict = judge_tempering(baseline, _tempering_arm(10, 9), True)
+    assert not verdict.met
+    assert not verdict.human_challenged_falls
+    # A machine-voice fall voids it even if human falls.
+    verdict = judge_tempering(baseline, _tempering_arm(7, 8), True)
+    assert not verdict.met
+    assert not verdict.machine_challenged_holds
+    # Unpaired percepts void it: the arms must differ
+    # in the belief update alone.
+    verdict = judge_tempering(baseline, _tempering_arm(7, 9), False)
+    assert not verdict.met
+    assert not verdict.paired_percepts_identical
+
+
+def test_compare_likelihood_exponents_reports_both_arms_paired():
+    from shieldcall.eval.closed_loop_diagnosis import (
+        compare_likelihood_exponents,
+    )
+
+    comparison = compare_likelihood_exponents(_clips(), [], n_per_class=1)
+    assert comparison.baseline.likelihood_exponent == 1.0
+    assert comparison.candidate.likelihood_exponent == pytest.approx(0.5)
+    for arm in (comparison.baseline, comparison.candidate):
+        assert arm.runs_total == 4
+        assert arm.human_runs == 2
+        assert arm.machine_runs == 2
+        assert arm.challenged_total == (
+            arm.human_challenged + arm.machine_challenged
+        )
+    # The pipeline is untouched by the exponent, so
+    # paired percepts must be identical.
+    assert comparison.paired_max_synth_identical is True
+    assert comparison.verdict.paired_percepts_identical is True
+    assert set(comparison.challenged_delta_by_hypothesis) == {
+        "benign",
+        "social_engineering",
+        "synthetic_full",
+        "handoff",
+    }
+    report = comparison.to_dict()
+    assert report["candidate"]["likelihood_exponent"] == pytest.approx(0.5)
+    assert report["verdict"]["met"] == comparison.verdict.met
