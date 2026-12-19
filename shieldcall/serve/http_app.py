@@ -30,6 +30,11 @@ log = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 from ..application.detector import DetectorApplication
+from ..governance.consent import (
+    ConsentLedger,
+    ConsentLedgerError,
+    consent_db_path_from_env,
+)
 from ..eval.corpora.independent_scripts import independent_scripts
 from ..ingest.amazon_connect import AmazonConnectError, AmazonConnectStream
 from ..ingest.freeswitch import FreeSwitchError, FreeSwitchMediaStream
@@ -92,6 +97,36 @@ def _app_jwt_auth() -> Optional[AppJwtAuth]:
         _jwt_auth_env_key = key
         _jwt_auth_instance = AppJwtAuth.from_env()
     return _jwt_auth_instance
+
+_consent_ledger_instance: Optional[ConsentLedger] = None
+_consent_ledger_path: Optional[str] = None
+
+
+def _consent_ledger() -> Optional[ConsentLedger]:
+    """Consent ledger for the in-app ingest route (ADR-040).
+
+    SHIELDCALL_CONSENT_DB_PATH set means hellos must carry a
+    valid consent_ref or the stream never starts. Unset means
+    no ledger: consent_ref is recorded, not validated (the
+    ADR-015 behaviour, kept until an app client can obtain a
+    consent record). A configured path that cannot be opened
+    raises ConsentLedgerError: a broken ledger must not degrade
+    to no ledger. Cached per path, rebuilt when the path
+    changes, so tests can set the env per case.
+    """
+    global _consent_ledger_instance, _consent_ledger_path
+    path = consent_db_path_from_env()
+    if path != _consent_ledger_path:
+        # Open first, cache second: a path that fails to open
+        # must raise on every connection, not cache as "no
+        # ledger" after the first failure.
+        instance = ConsentLedger(path) if path is not None else None
+        if _consent_ledger_instance is not None:
+            _consent_ledger_instance.close()
+        _consent_ledger_instance = instance
+        _consent_ledger_path = path
+    return _consent_ledger_instance
+
 
 def _sidecar_tokens() -> Dict[str, str]:
     """Configured bearer tokens, read lazily so tests can set env per case."""
@@ -1330,7 +1365,15 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
             # /v1/calls and create unbounded sessions.
             await ws.close(code=4404, reason="unknown call_id")
             return
-        stream = InAppMediaStream(call_id=call_id)
+        try:
+            ledger = _consent_ledger()
+        except ConsentLedgerError as exc:
+            # Configured but unreadable: refuse the connection
+            # rather than serve without the consent gate.
+            log.error("consent ledger unavailable: %s", exc)
+            await ws.close(code=4503, reason="consent ledger unavailable")
+            return
+        stream = InAppMediaStream(call_id=call_id, consent_ledger=ledger)
         try:
             while True:
                 msg = await ws.receive_json()

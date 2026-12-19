@@ -136,9 +136,10 @@ def test_all_encoded_rates_accepted(rate):
 
 
 def test_hello_records_stream_id_and_consent_ref_without_validating_it():
-    # consent_ref is recorded for audit; no consent ledger exists
-    # to validate it against (ADR-015 item 8). Recording it must
-    # never be mistaken for a check.
+    # Without a consent ledger, consent_ref is recorded for
+    # audit and not validated (ADR-015 item 8; ADR-040 adds the
+    # gate when a ledger is supplied). Recording it must never
+    # be mistaken for a check.
     stream = _stream()
     stream.handle_message(
         _hello(stream_id="s-1", consent_ref="consent-123")

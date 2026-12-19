@@ -36,9 +36,11 @@ no app client exists yet -- see ADR-015 item 11):
 What the protocol does NOT provide, and this adapter does not
 pretend otherwise: no WebRTC peer connection, no RTP/SRTP/DTLS
 (the fork is the app's own WebSocket channel, not a peer
-connection); no consent-ledger validation (consent_ref is
-recorded, never validated -- no ledger exists yet, ADR-015
-item 8); no packet-loss concealment (a gap is flagged
+connection); consent-ledger validation only when a ledger is
+supplied (ADR-040: with one, a hello without a valid
+consent_ref is refused and no session exists; without one,
+consent_ref is recorded, never validated, as ADR-015 item 8
+left it); no packet-loss concealment (a gap is flagged
 discontinuous on the next real frame, never filled with
 synthesised audio, ADR-015 item 7).
 """
@@ -52,6 +54,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from ..governance.consent import SCOPE_ACOUSTIC, ConsentLedgerError
 from .accounting import PacketAccounting
 from .frame import FRAME_MS, FRAME_SAMPLES_8K, MediaFrame
 from .opus import OpusDecoder, OpusDecoderUnavailable, OpusError
@@ -114,6 +117,11 @@ class InAppMediaStream:
       the call with POST /v1/calls and puts the same id in the
       websocket URI; a hello `call_id` that disagrees is a
       protocol error, not something to re-route.
+    - consent_ledger: a governance ConsentLedger, or None. With
+      one, the hello must carry a consent_ref that validates
+      for acoustic scope (ADR-040, TDD sections 4 and 14.2) or
+      the stream never starts. Without one, consent_ref is
+      recorded for audit and not validated (ADR-015 item 8).
     - decoder: an object with decode(bytes) -> float32 samples at
       8 kHz and an optional close(). Supplied by tests; when
       omitted, a real OpusDecoder is built at hello time, so a
@@ -122,7 +130,7 @@ class InAppMediaStream:
       on finish/stop: one decoder per stream, never shared.
     """
 
-    def __init__(self, call_id: str, decoder: Any = None):
+    def __init__(self, call_id: str, decoder: Any = None, consent_ledger: Any = None):
         if not call_id:
             raise InAppError("call_id is required")
         self.call_id = call_id
@@ -131,6 +139,8 @@ class InAppMediaStream:
         self.finished = False
         self.hello: Dict[str, Any] = {}
         self.consent_ref: Optional[str] = None
+        self.consent_scope: Optional[str] = None
+        self._consent_ledger = consent_ledger
         self.track: Optional[str] = None
         self.sample_rate: Optional[int] = None
         self._decoder = decoder
@@ -296,14 +306,34 @@ class InAppMediaStream:
         consent_ref = msg.get("consent_ref")
         if consent_ref is not None and not isinstance(consent_ref, str):
             raise InAppError("consent_ref must be a string when present")
+        consent_scope = None
+        if self._consent_ledger is not None:
+            # ADR-040: validated at session open; without a valid
+            # record no session exists, so nothing forks into it.
+            # A ledger that cannot be reached refuses too: "cannot
+            # check" is not authorized.
+            try:
+                decision = self._consent_ledger.validate(
+                    consent_ref, required_scope=SCOPE_ACOUSTIC
+                )
+            except ConsentLedgerError as exc:
+                raise InAppError(f"consent check unavailable: {exc}") from exc
+            if not decision.allowed:
+                raise InAppError(
+                    f"consent_ref refused ({decision.reason}): no valid "
+                    "consent record, so no session exists (ADR-040)"
+                )
+            consent_scope = decision.record.scope if decision.record else None
         self.hello = dict(msg)
         self.sample_rate = rate
         self.track = track
         self.stream_sid = stream_id or ""
-        # Recorded for audit only: no consent ledger exists to
-        # validate it against (ADR-015 item 8). Recording it is
-        # not a claim that it was checked.
+        # With a ledger, checked above and consent_scope carries
+        # the granted scope for the downstream language gate.
+        # Without one, recorded for audit only (ADR-015 item 8):
+        # recording it is not a claim that it was checked.
         self.consent_ref = consent_ref
+        self.consent_scope = consent_scope
         if track == TRACK_FAR_END and self._decoder is None:
             try:
                 self._decoder = OpusDecoder(output_rate=OUTPUT_RATE, channels=1)
