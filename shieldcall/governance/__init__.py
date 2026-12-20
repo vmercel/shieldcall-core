@@ -1,5 +1,5 @@
 """Governance plane (TDD v2.0 section 3, P5): consent ledger,
-and in later slices signed events, release gates, model card.
+signed events, and in later slices release gates, model card.
 """
 
 from .consent import (
@@ -12,6 +12,18 @@ from .consent import (
     ConsentLedgerError,
     ConsentRecord,
 )
+from .signed_events import (
+    EventProvenance,
+    EventSigner,
+    EventVerifier,
+    RiskEvent,
+    SignedEventError,
+    SignedRiskEvent,
+    Tier,
+    VerifyDecision,
+    should_emit,
+    signer_config_from_env,
+)
 
 __all__ = [
     "SCOPE_ACOUSTIC",
@@ -22,4 +34,14 @@ __all__ = [
     "ConsentLedger",
     "ConsentLedgerError",
     "ConsentRecord",
+    "EventProvenance",
+    "EventSigner",
+    "EventVerifier",
+    "RiskEvent",
+    "SignedEventError",
+    "SignedRiskEvent",
+    "Tier",
+    "VerifyDecision",
+    "should_emit",
+    "signer_config_from_env",
 ]

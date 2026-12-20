@@ -35,6 +35,14 @@ from ..governance.consent import (
     ConsentLedgerError,
     consent_db_path_from_env,
 )
+from ..governance.signed_events import (
+    EventProvenance,
+    EventSigner,
+    RiskEvent,
+    SignedEventError,
+    Tier,
+    signer_config_from_env,
+)
 from ..eval.corpora.independent_scripts import independent_scripts
 from ..ingest.amazon_connect import AmazonConnectError, AmazonConnectStream
 from ..ingest.freeswitch import FreeSwitchError, FreeSwitchMediaStream
@@ -126,6 +134,34 @@ def _consent_ledger() -> Optional[ConsentLedger]:
         _consent_ledger_instance = instance
         _consent_ledger_path = path
     return _consent_ledger_instance
+
+
+_event_signer_instance: Optional[Tuple[EventSigner, EventProvenance]] = None
+_event_signer_env_key: Optional[tuple] = None
+
+
+def _event_signer() -> Optional[Tuple[EventSigner, EventProvenance]]:
+    """Signed risk events (ADR-041), read lazily per env.
+
+    SHIELDCALL_EVENT_SIGNING_KEY_B64 unset means no signing:
+    routes emit exactly what they emitted before. Set means
+    the I8 provenance triple must be set too; partial
+    configuration raises SignedEventError so create_app
+    refuses to boot rather than signing invented provenance.
+    Cached per env tuple so tests can set it per case.
+    """
+    global _event_signer_instance, _event_signer_env_key
+    key = (
+        os.environ.get("SHIELDCALL_EVENT_SIGNING_KEY_B64", ""),
+        os.environ.get("SHIELDCALL_MODEL_HASH", ""),
+        os.environ.get("SHIELDCALL_LEXICON_LOCK", ""),
+        os.environ.get("SHIELDCALL_CALIB_VERSION", ""),
+    )
+    if _event_signer_env_key != key:
+        instance = signer_config_from_env()
+        _event_signer_instance = instance
+        _event_signer_env_key = key
+    return _event_signer_instance
 
 
 def _sidecar_tokens() -> Dict[str, str]:
@@ -443,6 +479,36 @@ def _last_event_dict(sess: CallSession, events: Optional[List[SessionEvent]] = N
         "n_turns": int(sess.n_turns),
         "last_text": sess.last_text,
     }
+    config = _event_signer()
+    if config is not None and risk is not None:
+        signer, provenance = config
+        # Honest empties where CSCF assesses nothing yet
+        # (ADR-041): severity 0, no requested action, no
+        # explanation id until the closed template set exists.
+        passport = sess.pipeline.last_passport
+        clamp = lambda v: min(1.0, max(0.0, float(v)))  # noqa: E731
+        event = RiskEvent(
+            session_id=sess.call_id,
+            media_ts_us=int(round(float(risk.timestamp_sec) * 1_000_000)),
+            tier=Tier[str(risk.tier)] if str(risk.tier) in Tier.__members__ else Tier.ABSTAIN,
+            p_threat=clamp(risk.risk_score),
+            lo=clamp(min(risk.conformal_lower, risk.conformal_upper)),
+            hi=clamp(max(risk.conformal_lower, risk.conformal_upper)),
+            p_voice=clamp(risk.acoustic_synth_prob),
+            p_script=clamp(risk.linguistic_fraud_prob),
+            severity=0.0,
+            stage=max(0, int(risk.progression_depth)),
+            requested_action="",
+            tactics=tuple(risk.active_linguistic_groups),
+            belief=tuple(clamp(v) for v in sess.agent.belief.as_dict().values()),
+            action=sess.last_action.value,
+            explanation_id="",
+            channel_cell=passport.cell if passport is not None else "",
+            model_hash=provenance.model_hash,
+            lexicon_lock=provenance.lexicon_lock,
+            calib_version=provenance.calib_version,
+        )
+        out["signed_event"] = signer.sign(event).to_dict()
     return out
 
 
@@ -461,6 +527,16 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
     # Fail closed at startup: the detector API must not serve unauthenticated
     # (P2-4 gap; the hosted endpoint already had this from P2-5).
     _require_sidecar_auth_configured()
+    # Signed risk events (ADR-041): a partial signing
+    # configuration refuses to boot; unset is the pre-ADR
+    # behaviour and boots normally.
+    try:
+        _event_signer()
+    except SignedEventError as exc:
+        raise RuntimeError(
+            f"Signed-event configuration is unusable ({exc}). "
+            "Refusing to serve unsigned or with invented provenance."
+        ) from exc
     # Persistent per-client quota store (P2-6 Phase 1). Fail closed at
     # startup too: a deployment that cannot open its quota database must
     # not boot and serve unthrottled.
@@ -603,6 +679,11 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
         body["route_latency"] = app.state.latency.snapshot()
         cors = app.state.cors
         body["cors"] = {"origins": list(cors.origins), "wildcard": cors.wildcard}
+        config = _event_signer()
+        body["signed_events"] = {
+            "configured": config is not None,
+            "key_id": config[0].key_id if config is not None else None,
+        }
         return body
 
     @app.get("/ready")
