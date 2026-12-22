@@ -1,5 +1,5 @@
 """Governance plane (TDD v2.0 section 3, P5): consent ledger,
-signed events, release gates, and in a later slice the model card.
+signed events, release gates, and the model card.
 """
 
 from .consent import (
@@ -11,6 +11,12 @@ from .consent import (
     ConsentLedger,
     ConsentLedgerError,
     ConsentRecord,
+)
+from .model_card import (
+    ModelCardError,
+    model_card_updated,
+    render_model_card,
+    validate_model_card,
 )
 from .release_gates import (
     GateResult,
@@ -43,6 +49,7 @@ __all__ = [
     "ConsentRecord",
     "EventProvenance",
     "GateResult",
+    "ModelCardError",
     "ReleaseGateError",
     "ReleaseReport",
     "EventSigner",
@@ -53,6 +60,9 @@ __all__ = [
     "Tier",
     "VerifyDecision",
     "evaluate_release",
+    "model_card_updated",
+    "render_model_card",
+    "validate_model_card",
     "evidence_template",
     "should_emit",
     "signer_config_from_env",
