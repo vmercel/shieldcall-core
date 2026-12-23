@@ -111,16 +111,18 @@ _consent_ledger_path: Optional[str] = None
 
 
 def _consent_ledger() -> Optional[ConsentLedger]:
-    """Consent ledger for the in-app ingest route (ADR-040).
+    """Consent ledger for the consent-gated ingest routes
+    (in-app ADR-040, Twilio ADR-044).
 
-    SHIELDCALL_CONSENT_DB_PATH set means hellos must carry a
-    valid consent_ref or the stream never starts. Unset means
-    no ledger: consent_ref is recorded, not validated (the
-    ADR-015 behaviour, kept until an app client can obtain a
-    consent record). A configured path that cannot be opened
-    raises ConsentLedgerError: a broken ledger must not degrade
-    to no ledger. Cached per path, rebuilt when the path
-    changes, so tests can set the env per case.
+    SHIELDCALL_CONSENT_DB_PATH set means a stream must present
+    a valid consent_ref at session open or it never starts.
+    Unset means no ledger: consent_ref is recorded, not
+    validated (the staged behaviour, kept until clients and
+    operator TwiML can present records everywhere). A
+    configured path that cannot be opened raises
+    ConsentLedgerError: a broken ledger must not degrade to no
+    ledger. Cached per path, rebuilt when the path changes, so
+    tests can set the env per case.
     """
     global _consent_ledger_instance, _consent_ledger_path
     path = consent_db_path_from_env()
@@ -922,6 +924,12 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
     # adapter rejects a `start.callSid` that does not match. The
     # stream is recommend-only like every other ingest path: audio
     # flows into the same pipeline and session, nothing hangs up.
+    #
+    # Consent (ADR-044): with SHIELDCALL_CONSENT_DB_PATH set, the
+    # operator's TwiML must pass the consent ledger ref as
+    # <Parameter name="consent_ref"/> and the adapter refuses the
+    # start without a valid record. Unset, the ref is recorded,
+    # not validated.
 
     def _twilio_tokens() -> Dict[str, str]:
         multi = os.environ.get("SHIELDCALL_TWILIO_TOKENS", "").strip()
@@ -960,7 +968,16 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
             # /v1/calls and create unbounded sessions.
             await ws.close(code=4404, reason="unknown call_id")
             return
-        stream = TwilioMediaStream(call_id=call_id)
+        try:
+            ledger = _consent_ledger()
+        except ConsentLedgerError as exc:
+            # Configured but unreadable: refuse the connection
+            # rather than serve without the consent gate
+            # (ADR-044, same contract as the in-app route).
+            log.error("consent ledger unavailable: %s", exc)
+            await ws.close(code=4503, reason="consent ledger unavailable")
+            return
+        stream = TwilioMediaStream(call_id=call_id, consent_ledger=ledger)
         try:
             while True:
                 msg = await ws.receive_json()

@@ -33,6 +33,16 @@ example numbers it globally across tracks), so a chunk jump across
 tracks is not a gap. A timestamp that jumps past the end of the
 previous payload is a gap; a timestamp that goes backwards, or a
 chunk repeated on the same track, is a duplicate and is dropped.
+
+Consent (ADR-044): the operator puts the consent ledger ref in
+TwiML as <Parameter name="consent_ref" .../> inside <Stream>, and
+it arrives as start.customParameters.consent_ref. With a consent
+ledger supplied, the start is refused unless that ref validates
+for acoustic scope, so no session exists without a record (TDD
+sections 4 and 14.2). Without one, the ref is recorded on the
+stream, never validated, and consent_scope stays None so the
+recording cannot be mistaken for a check. Other custom
+parameters are neither stored nor logged.
 """
 
 from __future__ import annotations
@@ -44,6 +54,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from ..governance.consent import SCOPE_ACOUSTIC, ConsentLedgerError
 from .accounting import PacketAccounting
 from .frame import FRAME_MS, FRAME_SAMPLES_8K, MediaFrame
 from .g711 import _MULAW_TABLE, mulaw_decode
@@ -91,9 +102,18 @@ class TwilioMediaStream:
     - analyzed_track: the leg that becomes frames. Default "inbound"
       (the remote caller, the leg ShieldCall scores). The other leg is
       counted but never decoded.
+    - consent_ledger: a governance ConsentLedger, or None. With one,
+      `start.customParameters.consent_ref` must validate for acoustic
+      scope or the start is refused and the stream never starts
+      (ADR-044). Without one, the ref is recorded, not validated.
     """
 
-    def __init__(self, call_id: str, analyzed_track: str = TRACK_INBOUND):
+    def __init__(
+        self,
+        call_id: str,
+        analyzed_track: str = TRACK_INBOUND,
+        consent_ledger: Any = None,
+    ):
         if not call_id:
             raise TwilioError("call_id is required")
         if analyzed_track not in TRACKS:
@@ -103,6 +123,9 @@ class TwilioMediaStream:
         self.stream_sid: Optional[str] = None
         self.call_sid: Optional[str] = None
         self.tracks: List[str] = []
+        self.consent_ref: Optional[str] = None
+        self.consent_scope: Optional[str] = None
+        self._consent_ledger = consent_ledger
         self.started = False
         self.stopped = False
         self.dtmf_digits: List[str] = []
@@ -234,11 +257,46 @@ class TwilioMediaStream:
             raise TwilioError(
                 f"analyzed track {self.analyzed_track!r} not in stream tracks {tracks!r}"
             )
+        consent_ref, consent_scope = self._check_consent(start)
         self.stream_sid = str(stream_sid)
         self.call_sid = str(call_sid)
         self.tracks = [str(t) for t in tracks]
+        self.consent_ref = consent_ref
+        self.consent_scope = consent_scope
         self.started = True
         return []
+
+    def _check_consent(self, start: Dict[str, Any]):
+        """Extract and, with a ledger, validate the consent ref
+        (ADR-044). Returns (consent_ref, consent_scope); scope is
+        None when no ledger checked anything. Raises TwilioError
+        on a malformed parameter or a refused record, before any
+        stream state is set, so a refused start leaves the stream
+        unstarted and media stays refused as media-before-start."""
+        params = start.get("customParameters")
+        if params is not None and not isinstance(params, dict):
+            raise TwilioError("start customParameters must be an object")
+        # Only consent_ref is read. The rest is operator data:
+        # not stored, not logged, not echoed in errors.
+        consent_ref = (params or {}).get("consent_ref")
+        if consent_ref is not None and not isinstance(consent_ref, str):
+            raise TwilioError("customParameters.consent_ref must be a string")
+        if self._consent_ledger is None:
+            return consent_ref, None
+        try:
+            decision = self._consent_ledger.validate(
+                consent_ref, required_scope=SCOPE_ACOUSTIC
+            )
+        except ConsentLedgerError as exc:
+            # "Cannot check" is not authorized (ADR-040 item 3).
+            raise TwilioError(f"consent check unavailable: {exc}") from exc
+        if not decision.allowed:
+            raise TwilioError(
+                f"consent_ref refused ({decision.reason}): no valid "
+                "consent record, so no session exists (ADR-044)"
+            )
+        scope = decision.record.scope if decision.record else None
+        return consent_ref, scope
 
     def _on_media(self, msg: Dict[str, Any]) -> List[MediaFrame]:
         if not self.started:
