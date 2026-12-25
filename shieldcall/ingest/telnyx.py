@@ -14,6 +14,7 @@ Protocol (Telnyx docs, "Media Streaming over Websockets", read
 - start: {"event": "start", "sequence_number": "1",
     "start": {"user_id", "call_control_id", "call_session_id",
               "from", "to", "tags", "client_state",
+              "custom_parameters": {"consent_ref": "..."},
               "media_format": {"encoding": "PCMU",
                                "sample_rate": 8000, "channels": 1}},
     "stream_id": "..."}
@@ -46,6 +47,17 @@ Protocol (Telnyx docs, "Media Streaming over Websockets", read
   malformed_frame, 100004 invalid_media, 100005 rate_limit_reached.
 - clear: {"event": "clear"} is sent only; this adapter never sends.
 
+Consent (ADR-046): the operator puts the consent ledger ref in
+custom_parameters on streaming_start (or a TeXML <Parameter>), and
+it arrives as start.custom_parameters.consent_ref. With a consent
+ledger supplied, the start is refused unless that ref validates
+for acoustic scope and its number subject matches the from or to
+leg, so no session exists without a record for a party to the
+call (TDD sections 4 and 14.2). Without one, the ref is recorded
+on the stream, never validated, and consent_scope stays None so
+the recording cannot be mistaken for a check. Other custom
+parameters are neither stored nor logged.
+
 Continuity is judged from media.timestamp, not from chunk: chunk is
 ONE counter shared by both tracks, so a jump in it means media was
 lost somewhere on the stream but cannot say on which leg. A
@@ -65,6 +77,11 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from ..governance.consent import (
+    SCOPE_ACOUSTIC,
+    SUBJECT_NUMBER,
+    ConsentLedgerError,
+)
 from .accounting import PacketAccounting
 from .frame import FRAME_MS, FRAME_SAMPLES_8K, MediaFrame
 from .g711 import alaw_decode, mulaw_decode
@@ -133,9 +150,19 @@ class TelnyxMediaStream:
       `start`, so the operator must request the right leg with
       `stream_track` when starting the stream; the per-message
       filter here is the backstop.
+    - consent_ledger: a governance ConsentLedger, or None. With one,
+      `start.custom_parameters.consent_ref` must validate for
+      acoustic scope and name a number on the call, or the start
+      is refused and the stream never starts (ADR-046). Without
+      one, the ref is recorded, not validated.
     """
 
-    def __init__(self, call_id: str, analyzed_track: str = TRACK_INBOUND):
+    def __init__(
+        self,
+        call_id: str,
+        analyzed_track: str = TRACK_INBOUND,
+        consent_ledger: Any = None,
+    ):
         if not call_id:
             raise TelnyxError("call_id is required")
         if analyzed_track not in TRACKS:
@@ -150,6 +177,9 @@ class TelnyxMediaStream:
         self.tags: List[str] = []
         self.client_state: Optional[str] = None
         self.encoding: Optional[str] = None
+        self.consent_ref: Optional[str] = None
+        self.consent_scope: Optional[str] = None
+        self._consent_ledger = consent_ledger
         self.last_sequence_number: Optional[int] = None
         self.started = False
         self.stopped = False
@@ -291,6 +321,7 @@ class TelnyxMediaStream:
         # No tracks list is declared in start (unlike Twilio): the
         # operator selects the leg with stream_track at stream start,
         # and the adapter filters per message below.
+        consent_ref, consent_scope = self._check_consent(start)
         self.stream_id = str(stream_id)
         self.call_control_id = str(call_control_id)
         self.call_session_id = _as_str(start.get("call_session_id"))
@@ -300,8 +331,54 @@ class TelnyxMediaStream:
         self.tags = [str(t) for t in tags] if isinstance(tags, list) else []
         self.client_state = _as_str(start.get("client_state"))
         self.encoding = str(encoding)
+        self.consent_ref = consent_ref
+        self.consent_scope = consent_scope
         self.started = True
         return []
+
+    def _check_consent(self, start: Dict[str, Any]):
+        """Extract and, with a ledger, validate the consent ref
+        (ADR-046). Returns (consent_ref, consent_scope); scope is
+        None when no ledger checked anything. Raises TelnyxError
+        on a malformed parameter, a refused record, or a record
+        whose number is on neither leg, before any stream state
+        is set, so a refused start leaves the stream unstarted
+        and media stays refused as media-before-start."""
+        consent_ref = _consent_ref_from_params(start.get("custom_parameters"))
+        if self._consent_ledger is None:
+            return consent_ref, None
+        try:
+            decision = self._consent_ledger.validate(
+                consent_ref, required_scope=SCOPE_ACOUSTIC
+            )
+        except ConsentLedgerError as exc:
+            # "Cannot check" is not authorized (ADR-040 item 3).
+            raise TelnyxError(f"consent check unavailable: {exc}") from exc
+        if not decision.allowed:
+            raise TelnyxError(
+                f"consent_ref refused ({decision.reason}): no valid "
+                "consent record, so no session exists (ADR-046)"
+            )
+        record = decision.record
+        legs = {
+            _normalize_number(start.get("from")),
+            _normalize_number(start.get("to")),
+        }
+        legs.discard(None)
+        if (
+            record is None
+            or record.subject_kind != SUBJECT_NUMBER
+            or _normalize_number(record.subject_id) not in legs
+        ):
+            # Telnyx start carries both numbers, unlike Twilio
+            # (ADR-044), so a valid ref for someone not on this
+            # call opens nothing.
+            raise TelnyxError(
+                "consent_ref refused (subject_mismatch): the record "
+                "does not name a number on this call, so no session "
+                "exists (ADR-046)"
+            )
+        return consent_ref, record.scope
 
     def _on_media(self, msg: Dict[str, Any]) -> List[MediaFrame]:
         if not self.started:
@@ -520,6 +597,55 @@ class TelnyxMediaStream:
             return int(value)  # type: ignore[arg-type]
         except (TypeError, ValueError) as exc:
             raise TelnyxError(f"{name} is not an integer: {value!r}") from exc
+
+
+def _consent_ref_from_params(params: Any) -> Optional[str]:
+    """The consent_ref out of start.custom_parameters (ADR-046).
+
+    Telnyx delivers a map of strings in the start message; the
+    array of {name, value} objects is the shape the operator
+    sends on streaming_start, accepted here too so a start
+    carrying it verbatim does not fail for shape alone. Only
+    consent_ref is read. The rest is operator data: not stored,
+    not logged, not echoed in errors."""
+    if params is None:
+        return None
+    if isinstance(params, dict):
+        consent_ref = params.get("consent_ref")
+        if consent_ref is not None and not isinstance(consent_ref, str):
+            raise TelnyxError("custom_parameters.consent_ref must be a string")
+        return consent_ref
+    if isinstance(params, list):
+        consent_ref: Optional[str] = None
+        for entry in params:
+            if not isinstance(entry, dict):
+                raise TelnyxError(
+                    "custom_parameters entries must be {name, value} objects"
+                )
+            name, value = entry.get("name"), entry.get("value")
+            if not isinstance(name, str) or not isinstance(value, str):
+                raise TelnyxError(
+                    "custom_parameters entries must have string name and value"
+                )
+            if name == "consent_ref":
+                if consent_ref is not None:
+                    raise TelnyxError(
+                        "custom_parameters carries consent_ref twice"
+                    )
+                consent_ref = value
+        return consent_ref
+    raise TelnyxError("start custom_parameters must be an object")
+
+
+def _normalize_number(value: Any) -> Optional[str]:
+    """A phone number for leg comparison (ADR-046): formatting
+    stripped, leading + kept, so national format never silently
+    matches an E.164 record. None when there is no usable
+    number."""
+    if not isinstance(value, str):
+        return None
+    cleaned = "".join(c for c in value.strip() if c not in " -().")
+    return cleaned or None
 
 
 def _as_str(value: Any) -> Optional[str]:

@@ -1029,6 +1029,12 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
     # implementation) and is logged as a follow-up in ADR-011. The
     # stream is recommend-only like every other ingest path: audio
     # flows into the same pipeline and session, nothing hangs up.
+    #
+    # Consent (ADR-046): with SHIELDCALL_CONSENT_DB_PATH set, the
+    # operator's streaming_start must pass the consent ledger ref
+    # in custom_parameters and the adapter refuses the start
+    # without a valid record naming a number on the call. Unset,
+    # the ref is recorded, not validated.
 
     def _telnyx_tokens() -> Dict[str, str]:
         multi = os.environ.get("SHIELDCALL_TELNYX_TOKENS", "").strip()
@@ -1067,7 +1073,16 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
             # /v1/calls and create unbounded sessions.
             await ws.close(code=4404, reason="unknown call_id")
             return
-        stream = TelnyxMediaStream(call_id=call_id)
+        try:
+            ledger = _consent_ledger()
+        except ConsentLedgerError as exc:
+            # Configured but unreadable: refuse the connection
+            # rather than serve without the consent gate
+            # (ADR-046, same contract as the Twilio route).
+            log.error("consent ledger unavailable: %s", exc)
+            await ws.close(code=4503, reason="consent ledger unavailable")
+            return
+        stream = TelnyxMediaStream(call_id=call_id, consent_ledger=ledger)
         try:
             while True:
                 msg = await ws.receive_json()
