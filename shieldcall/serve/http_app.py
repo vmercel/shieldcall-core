@@ -1135,6 +1135,14 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
     # NOT verified here; the query token is the auth mechanism in
     # this slice, the same as the Twilio route.
     #
+    # Consent (ADR-047): with SHIELDCALL_CONSENT_DB_PATH set, the
+    # operator's NCCO websocket headers must carry the consent
+    # ledger ref as "consent_ref" and the adapter refuses the
+    # connected message without a valid record. Vonage sends no
+    # call numbers, so the record cannot be bound to a leg of
+    # the call the way Telnyx binds it (ADR-046). Unset, the ref
+    # is recorded, not validated.
+    #
     # Unlike the Twilio and Telnyx routes, this route reads both text
     # and binary WebSocket messages: text is JSON events, binary is
     # raw L16 PCM. There is no stop event, so the stream ends when
@@ -1180,7 +1188,16 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
             # /v1/calls and create unbounded sessions.
             await ws.close(code=4404, reason="unknown call_id")
             return
-        stream = VonageMediaStream(call_id=call_id)
+        try:
+            ledger = _consent_ledger()
+        except ConsentLedgerError as exc:
+            # Configured but unreadable: refuse the connection
+            # rather than serve without the consent gate
+            # (ADR-047, same contract as the Telnyx route).
+            log.error("consent ledger unavailable: %s", exc)
+            await ws.close(code=4503, reason="consent ledger unavailable")
+            return
+        stream = VonageMediaStream(call_id=call_id, consent_ledger=ledger)
         try:
             while True:
                 msg = await ws.receive()

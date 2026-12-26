@@ -33,6 +33,19 @@ developer.vonage.com, read 2026-11-21):
   is the socket closing; call status arrives on the operator's
   HTTP eventUrl webhook, not on the socket.
 
+Consent (ADR-047): the operator puts the consent ledger ref in
+the NCCO websocket endpoint headers as "consent_ref", and it
+arrives flattened into websocket:connected. With a consent
+ledger supplied, the connected message is refused unless that
+ref validates for acoustic scope, so no session exists without
+a record (TDD sections 4 and 14.2); a reconnect connected is
+re-validated and must carry the same ref. Vonage sends no call
+numbers, so unlike Telnyx (ADR-046) the record cannot be bound
+to a leg of the call. Without a ledger, the ref is recorded on
+the stream, never validated, and consent_scope stays None so
+the recording cannot be mistaken for a check. The ref is kept
+out of the generic headers dict.
+
 What the protocol does NOT provide, and this adapter does not
 pretend otherwise: no stream identifier, no call identifier, no
 sequence number, no timestamp, and no per-message track label.
@@ -49,6 +62,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from ..governance.consent import SCOPE_ACOUSTIC, ConsentLedgerError
 from .accounting import PacketAccounting
 from .frame import FRAME_SAMPLES_8K, MediaFrame
 
@@ -85,9 +99,15 @@ class VonageMediaStream:
       no call identifier over the socket itself (ADR-012 item 9).
       The adapter cannot check the binding in-band; the route owns
       it, and a distinct URI per call is an operator obligation.
+    - consent_ledger: a governance ConsentLedger, or None. With
+      one, the `consent_ref` header flattened into
+      `websocket:connected` must validate for acoustic scope,
+      or the connected message is refused and the stream never
+      starts (ADR-047). Without one, the ref is recorded, not
+      validated.
     """
 
-    def __init__(self, call_id: str):
+    def __init__(self, call_id: str, consent_ledger: Any = None):
         if not call_id:
             raise VonageError("call_id is required")
         self.call_id = call_id
@@ -96,8 +116,13 @@ class VonageMediaStream:
         self.content_type: Optional[str] = None
         # NCCO headers flattened into websocket:connected, recorded
         # for audit only. No header is treated as an identity: the
-        # docs promise no particular header.
+        # docs promise no particular header. The one exception is
+        # consent_ref (ADR-047), which is read into consent_ref
+        # below and kept out of this dict.
         self.headers: Dict[str, Any] = {}
+        self.consent_ref: Optional[str] = None
+        self.consent_scope: Optional[str] = None
+        self._consent_ledger = consent_ledger
         self.reconnect_attempt: int = 0
         self.dtmf_events: List[Dict[str, Any]] = []
         self.notify_payloads: List[Any] = []
@@ -221,15 +246,32 @@ class VonageMediaStream:
         )
         content_type = msg.get("content-type")
         self._check_content_type(content_type)
-        if self.started:
+        if self.started and reconnect_attempt < 1:
             # A second connected on one instance is only legal as a
-            # reconnect announcement. The route never sends one: it
+            # reconnect announcement.
+            raise VonageError("second websocket:connected message")
+        # Consent is checked before any stream state moves
+        # (ADR-047), so a refused first connected leaves the
+        # stream unstarted and audio stays refused as
+        # audio-before-connected. A refused reconnect on a
+        # started stream finishes it instead: the record that
+        # opened the session no longer holds (or a different
+        # one was presented), so no further audio is scored
+        # under it.
+        try:
+            consent_ref, consent_scope = self._check_consent(msg)
+        except VonageError:
+            if self.started:
+                self._stats["discarded_on_close"] += int(self._buffer.size)
+                self._buffer = np.empty(0, dtype=np.float32)
+                self.finished = True
+            raise
+        if self.started:
+            # The route never sends a reconnect on one instance: it
             # creates a fresh instance per connection. Accepting it
             # here keeps the adapter honest about the gap it
             # implies: buffered audio from before the gap straddles
             # it and is discarded, not spliced across it.
-            if reconnect_attempt < 1:
-                raise VonageError("second websocket:connected message")
             self._stats["reconnects"] += 1
             self._stats["discarded_on_reconnect"] += int(self._buffer.size)
             self._buffer = np.empty(0, dtype=np.float32)
@@ -243,12 +285,56 @@ class VonageMediaStream:
             self.started = True
         self.reconnect_attempt = reconnect_attempt
         self.content_type = str(content_type)
+        self.consent_ref = consent_ref
+        self.consent_scope = consent_scope
         self.headers = {
             key: value
             for key, value in msg.items()
-            if key not in ("event", "content-type", "reconnect_attempt")
+            if key
+            not in ("event", "content-type", "reconnect_attempt", "consent_ref")
         }
         return []
+
+    def _check_consent(self, msg: Dict[str, Any]):
+        """Extract and, with a ledger, validate the consent ref
+        (ADR-047). Returns (consent_ref, consent_scope); scope is
+        None when no ledger checked anything. Raises VonageError
+        on a malformed ref, a refused record, or a reconnect
+        presenting a different ref than the stream started with.
+
+        No subject binding: the connected message carries no
+        call numbers, and a number asserted in another operator
+        header would prove nothing (ADR-047 item 3)."""
+        consent_ref = msg.get("consent_ref")
+        if consent_ref is not None and not isinstance(consent_ref, str):
+            raise VonageError("consent_ref header must be a string")
+        if self.started and consent_ref != self.consent_ref:
+            # The NCCO headers are fixed for the call, so a
+            # reconnect carries the same ref or it is not the
+            # session that was opened. Checked with or without a
+            # ledger: silently re-pointing the stream at another
+            # record would falsify the audit trail either way.
+            raise VonageError(
+                "consent_ref changed on reconnect: the session that "
+                "was opened cannot be re-pointed at another record "
+                "(ADR-047)"
+            )
+        if self._consent_ledger is None:
+            return consent_ref, None
+        try:
+            decision = self._consent_ledger.validate(
+                consent_ref, required_scope=SCOPE_ACOUSTIC
+            )
+        except ConsentLedgerError as exc:
+            # "Cannot check" is not authorized (ADR-040 item 3).
+            raise VonageError(f"consent check unavailable: {exc}") from exc
+        if not decision.allowed:
+            raise VonageError(
+                f"consent_ref refused ({decision.reason}): no valid "
+                "consent record, so no session exists (ADR-047)"
+            )
+        record = decision.record
+        return consent_ref, record.scope if record is not None else None
 
     def _on_dtmf(self, msg: Dict[str, Any]) -> List[MediaFrame]:
         if self.finished:
