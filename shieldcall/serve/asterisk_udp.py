@@ -27,6 +27,17 @@ close.
 The listener is receive-only: it never sends RTP back to Asterisk.
 The ARI `direction` is still `both` (the API allows no other
 value); Asterisk tolerates a peer that only listens.
+
+Consent (ADR-048): RTP carries no operator parameter object, so
+the operator presents the call's consent ledger ref at attach
+time. `attach_asterisk_listener` is the serving-layer entry, the
+equivalent of the websocket ingest routes: it resolves the
+ledger from SHIELDCALL_CONSENT_DB_PATH unless one is passed
+explicitly, refuses the attach when a configured ledger cannot
+be opened, and the stream refuses construction without a valid
+record, so no port is bound for an unconsented session. The
+listener itself takes the ledger explicitly and reads no
+environment, like the adapters.
 """
 
 from __future__ import annotations
@@ -34,14 +45,50 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from ..governance.consent import (
+    ConsentLedger,
+    ConsentLedgerError,
+    consent_db_path_from_env,
+)
 from ..ingest.accounting import PacketAccounting
 from ..ingest.asterisk import AsteriskError, AsteriskRtpStream
 from ..ingest.frame import MediaFrame
 from ..runtime.runtime import SidecarRuntime
 
 log = logging.getLogger(__name__)
+
+_consent_ledger_instance: Optional[ConsentLedger] = None
+_consent_ledger_path: Optional[str] = None
+
+def _consent_ledger() -> Optional[ConsentLedger]:
+    """Consent ledger for attach_asterisk_listener (ADR-048).
+
+    Mirrors the HTTP app's resolver: SHIELDCALL_CONSENT_DB_PATH
+    set means a stream must present a valid consent_ref at
+    attach or it never starts; unset means no ledger, and the
+    ref is recorded, not validated. A configured path that
+    cannot be opened raises ConsentLedgerError on every attach:
+    a broken ledger must not degrade to no ledger. Cached per
+    path, rebuilt when the path changes, so tests can set the
+    env per case. This is a separate cached instance from the
+    HTTP app's, on the same file when both are configured;
+    validation queries the database each time, so a revocation
+    through either instance is seen by the other.
+    """
+    global _consent_ledger_instance, _consent_ledger_path
+    path = consent_db_path_from_env()
+    if path != _consent_ledger_path:
+        # Open first, cache second: a path that fails to open
+        # must raise on every attach, not cache as "no ledger"
+        # after the first failure.
+        instance = ConsentLedger(path) if path is not None else None
+        if _consent_ledger_instance is not None:
+            _consent_ledger_instance.close()
+        _consent_ledger_instance = instance
+        _consent_ledger_path = path
+    return _consent_ledger_instance
 
 FrameSink = Callable[[str, List[MediaFrame], Optional[PacketAccounting]], None]
 """Called with (call_id, frames, accounting) for every batch of
@@ -65,6 +112,10 @@ class AsteriskUdpListener(asyncio.DatagramProtocol):
     - allowed_peer: if set, only datagrams from this (host, port)
       are accepted; anything else is dropped and counted. Set it
       to the Asterisk host's address whenever it is known.
+    - consent_ref / consent_ledger: the call's consent ledger
+      ref and ledger (ADR-048). With a ledger, construction is
+      refused without a valid record, so no listener exists to
+      bind. Without one, the ref is recorded, not validated.
     """
 
     def __init__(
@@ -77,6 +128,8 @@ class AsteriskUdpListener(asyncio.DatagramProtocol):
         track: str = "inbound",
         channel_id: Optional[str] = None,
         allowed_peer: Optional[Tuple[str, int]] = None,
+        consent_ref: Optional[str] = None,
+        consent_ledger: Any = None,
     ):
         self.call_id = call_id
         self.format = format
@@ -85,7 +138,12 @@ class AsteriskUdpListener(asyncio.DatagramProtocol):
         self.on_frames = on_frames
         self.allowed_peer = allowed_peer
         self.stream = AsteriskRtpStream(
-            call_id, format=format, track=track, channel_id=channel_id
+            call_id,
+            format=format,
+            track=track,
+            channel_id=channel_id,
+            consent_ref=consent_ref,
+            consent_ledger=consent_ledger,
         )
         self.transport: Optional[asyncio.DatagramTransport] = None
         self.error: Optional[AsteriskError] = None
@@ -174,6 +232,8 @@ async def attach_asterisk_listener(
     track: str = "inbound",
     channel_id: Optional[str] = None,
     allowed_peer: Optional[Tuple[str, int]] = None,
+    consent_ref: Optional[str] = None,
+    consent_ledger: Any = None,
 ) -> AsteriskUdpListener:
     """Start a UDP listener feeding one pre-opened call's session.
 
@@ -181,10 +241,28 @@ async def attach_asterisk_listener(
     into the session's pipeline at 8 kHz, and the listener refuses
     to start when the call does not already exist. Returns the
     started listener; the caller owns stopping it.
+
+    Consent (ADR-048): `consent_ref` is the call's consent ledger
+    ref, presented by the operator because RTP carries no
+    operator parameter object. The ledger is resolved from
+    SHIELDCALL_CONSENT_DB_PATH unless `consent_ledger` is passed
+    explicitly; passing None does not turn off environment
+    enforcement, because that is a deployment decision, not a
+    per-call one (the websocket routes behave the same). Order:
+    unknown call first (P2-6b), then the ledger, then stream
+    construction, then the bind, so a refused consent binds no
+    port. A configured ledger that cannot be opened raises
+    ConsentLedgerError rather than serving without the gate.
     """
     sess = rt.get_call(call_id)
     if sess is None:
         raise ValueError(f"unknown call_id {call_id!r}: open the call first")
+    if consent_ledger is None:
+        try:
+            consent_ledger = _consent_ledger()
+        except ConsentLedgerError as exc:
+            log.error("consent ledger unavailable: %s", exc)
+            raise
 
     def _push(_call_id: str, frames: List[MediaFrame], accounting=None) -> None:
         live = rt.get_call(call_id)
@@ -203,6 +281,8 @@ async def attach_asterisk_listener(
         track=track,
         channel_id=channel_id,
         allowed_peer=allowed_peer,
+        consent_ref=consent_ref,
+        consent_ledger=consent_ledger,
     )
     await listener.start()
     return listener

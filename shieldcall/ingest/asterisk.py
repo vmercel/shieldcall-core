@@ -36,12 +36,30 @@ The RTP parsing and continuity discipline live in the shared
 shieldcall.ingest.rtp module (used by the SIPREC adapter too);
 this module is only the Asterisk binding: format names, the
 error type, and the stream class.
+
+Consent (ADR-048): RTP carries no operator parameter object, so
+the operator presents the consent ledger ref when constructing
+the stream (and the listener), which is this adapter's session
+open. With a consent ledger supplied, construction is refused
+unless that ref validates for acoustic scope, so no listener
+exists and no port is bound without a record (TDD sections 4
+and 14.2); the first datagram re-validates, so a revocation
+between construction and media starting is refused before any
+frame is produced. RTP carries no call numbers, so unlike
+Telnyx (ADR-046) the record cannot be bound to a leg of the
+call, and the gate does not authenticate the RTP flow: the
+ADR-009 network controls still apply. Without a ledger, the
+ref is recorded on the stream, never validated, and
+consent_scope stays None so the recording cannot be mistaken
+for a check.
 """
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, List, Optional
 
+from ..governance.consent import SCOPE_ACOUSTIC, ConsentLedgerError
+from .frame import MediaFrame
 from .g711 import alaw_decode, mulaw_decode
 from .rtp import RtpError, RtpStream
 
@@ -79,6 +97,14 @@ class AsteriskRtpStream(RtpStream):
       one listener per leg.
     - channel_id: the externalMedia channel id; becomes the frame
       stream_sid. Defaults to call_id.
+    - consent_ref: the consent ledger ref for this call,
+      presented by the operator at construction because RTP
+      carries no operator parameter object (ADR-048).
+    - consent_ledger: a governance ConsentLedger, or None. With
+      one, `consent_ref` must validate for acoustic scope at
+      construction, and again at the first datagram, or the
+      session is refused. Without one, the ref is recorded,
+      not validated.
     """
 
     def __init__(
@@ -87,6 +113,8 @@ class AsteriskRtpStream(RtpStream):
         format: str = "ulaw",
         track: str = TRACK_INBOUND,
         channel_id: Optional[str] = None,
+        consent_ref: Optional[str] = None,
+        consent_ledger: Any = None,
     ):
         if format not in FORMATS:
             raise AsteriskError(
@@ -94,6 +122,8 @@ class AsteriskRtpStream(RtpStream):
             )
         if track not in TRACKS:
             raise AsteriskError(f"unknown track {track!r}")
+        if consent_ref is not None and not isinstance(consent_ref, str):
+            raise AsteriskError("consent_ref must be a string")
         decode = mulaw_decode if format == "ulaw" else alaw_decode
         super().__init__(
             call_id,
@@ -108,3 +138,61 @@ class AsteriskRtpStream(RtpStream):
             source_rate=SAMPLE_RATE,
         )
         self.format = format
+        self.consent_ref = consent_ref
+        self.consent_scope: Optional[str] = None
+        self._consent_ledger = consent_ledger
+        if consent_ledger is not None:
+            # Construction is this adapter's session open
+            # (ADR-048 item 2): refuse here, before any listener
+            # exists or port is bound, rather than after audio
+            # arrives. The object is not handed out on refusal.
+            self.consent_scope = self._validate_consent()
+
+    def handle_datagram(self, data: bytes) -> List[MediaFrame]:
+        if not self.started and not self.stopped and self._consent_ledger is not None:
+            # The media session opens at the first datagram
+            # (SSRC pin, ADR-009), which can be some time after
+            # construction: the operator attaches the listener,
+            # then creates the External Media channel. Re-check
+            # so a revocation or expiry in that gap is refused
+            # before any frame is produced (ADR-048 item 3).
+            # Later datagrams are not re-checked: revocation
+            # mid-stream takes effect at the next session open
+            # (TDD 14.2), as on every other adapter.
+            try:
+                self.consent_scope = self._validate_consent()
+            except AsteriskError:
+                # Terminal, like the Vonage reconnect refusal:
+                # no further datagram is scored under a record
+                # that no longer holds. The listener's
+                # fail-closed path closes the socket on this
+                # error; a direct caller gets after-stop
+                # refusals from here on.
+                self.stop()
+                raise
+        return super().handle_datagram(data)
+
+    def _validate_consent(self) -> Optional[str]:
+        """Validate the presented ref against the ledger
+        (ADR-048). Returns the validated scope. Raises
+        AsteriskError on a refused record or an unreachable
+        ledger.
+
+        No subject binding: an RTP datagram carries no call
+        numbers, and a number asserted by the same operator
+        presenting the ref would prove nothing (ADR-048
+        item 4)."""
+        try:
+            decision = self._consent_ledger.validate(
+                self.consent_ref, required_scope=SCOPE_ACOUSTIC
+            )
+        except ConsentLedgerError as exc:
+            # "Cannot check" is not authorized (ADR-040 item 3).
+            raise AsteriskError(f"consent check unavailable: {exc}") from exc
+        if not decision.allowed:
+            raise AsteriskError(
+                f"consent_ref refused ({decision.reason}): no valid "
+                "consent record, so no session exists (ADR-048)"
+            )
+        record = decision.record
+        return record.scope if record is not None else None
