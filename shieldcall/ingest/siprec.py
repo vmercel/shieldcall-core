@@ -50,6 +50,23 @@ Two deliberate limits of this slice, both fail-closed:
 - SIP Digest authentication (RFC 3261 §22) is NOT
   implemented. The listener gates on the SRC allowlist
   instead; see shieldcall.serve.siprec_sip.
+
+Consent (ADR-049): SIPREC defines no authorization field, so
+the SRC presents the call's consent ledger ref in an
+X-ShieldCall-Consent-Ref header on the initial INVITE. With
+a consent ledger supplied to the handler, that INVITE is
+refused (403, or 503 when the ledger cannot be reached)
+unless the ref validates for acoustic scope, and nothing is
+created on refusal: no session, no dialog, no RTP port. A
+re-INVITE on a live dialog is not re-validated; revocation
+takes effect at the next initial INVITE (TDD 14.2). The
+header and the metadata come from the same SRC and the
+scored AOR is not reliably a number, so unlike Telnyx
+(ADR-046) the record is not bound to a leg, and the gate
+does not authenticate the SRC or the RTP flow. Without a
+ledger, the ref is recorded on the session, never
+validated, and consent_scope stays None so the recording
+cannot be mistaken for a check.
 """
 
 from __future__ import annotations
@@ -58,10 +75,11 @@ import re
 import secrets
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
+from ..governance.consent import SCOPE_ACOUSTIC, ConsentLedgerError
 from .frame import MediaFrame
 from .g711 import alaw_decode, mulaw_decode
 from .rtp import RtpStream
@@ -73,6 +91,12 @@ METADATA_TYPES = ("application/rs-metadata+xml", "application/rs-metadata")
 """Content types accepted as recording metadata."""
 
 SDP_TYPE = "application/sdp"
+
+CONSENT_REF_HEADER = "x-shieldcall-consent-ref"
+"""SIP header the SRC presents the consent ledger ref in on
+the initial INVITE (ADR-049), lowercased as the header
+parser stores names. The wire name is
+X-ShieldCall-Consent-Ref."""
 
 # Static RTP payload types (RFC 3551) accepted in this slice.
 CODECS = {"PCMU": (0, mulaw_decode), "PCMA": (8, alaw_decode)}
@@ -509,6 +533,14 @@ class SiprecRecordingSession:
         as the RTP allowed_peer; empty when the offer carried no
         usable connection address."""
         self.stopped = False
+        self.consent_ref: Optional[str] = None
+        """Consent ledger ref presented on the initial INVITE
+        (ADR-049), set by the SIP handler. Kept for audit;
+        never echoed in a response."""
+        self.consent_scope: Optional[str] = None
+        """Validated consent scope, or None when no ledger
+        checked the ref, so a recording cannot be mistaken
+        for a check (ADR-049 item 6)."""
         self.remote_addr: str = ""
         """Address the SRC's SIP requests arrive from; the serving
         layer uses it as the RTP allowed_peer. Set by the SIP
@@ -766,6 +798,12 @@ class SiprecSipHandler:
       recording session when an INVITE creates it / a BYE ends
       it, so the serving layer can start and stop RTP
       listeners and open and close the runtime call.
+    - consent_ledger: a governance ConsentLedger, or None.
+      With one, the initial INVITE must present a valid
+      X-ShieldCall-Consent-Ref header (ADR-049) or it is
+      refused before any session, dialog, or port exists.
+      Without one, a presented ref is recorded on the
+      session, not validated.
     """
 
     def __init__(
@@ -776,6 +814,7 @@ class SiprecSipHandler:
         port_allocator: Callable[[], int],
         on_session_started: Optional[Callable[[SiprecRecordingSession], None]] = None,
         on_session_ended: Optional[Callable[[SiprecRecordingSession], None]] = None,
+        consent_ledger: Any = None,
     ):
         if not host or host == "0.0.0.0":
             raise SiprecError(
@@ -787,6 +826,7 @@ class SiprecSipHandler:
         self.port_allocator = port_allocator
         self.on_session_started = on_session_started
         self.on_session_ended = on_session_ended
+        self._consent_ledger = consent_ledger
         self._dialogs: Dict[str, _Dialog] = {}
 
     # -- entry point ----------------------------------------------------
@@ -883,8 +923,38 @@ class SiprecSipHandler:
                     headers, 488,
                     "Not Acceptable Here (metadata without a session)",
                 )
+            # Consent gate (ADR-049 item 2): the initial
+            # INVITE is this adapter's session open, so the
+            # ref is validated before the session, dialog,
+            # or any RTP port exists. A refusal creates
+            # nothing; the SRC may retry the same Call-ID
+            # with a valid ref as a new session open.
+            consent_ref = headers.get(CONSENT_REF_HEADER) or None
+            consent_scope: Optional[str] = None
+            if self._consent_ledger is not None:
+                try:
+                    decision = self._consent_ledger.validate(
+                        consent_ref, required_scope=SCOPE_ACOUSTIC
+                    )
+                except ConsentLedgerError:
+                    # "Cannot check" is not authorized
+                    # (ADR-040 item 3). 503 separates a ledger
+                    # outage from a refused record (403).
+                    return self._response(
+                        headers, 503,
+                        "Service Unavailable (consent check unavailable)",
+                    )
+                if not decision.allowed:
+                    return self._response(
+                        headers, 403,
+                        f"Forbidden (consent_ref refused: {decision.reason})",
+                    )
+                record = decision.record
+                consent_scope = record.scope if record is not None else None
             session_id = next(iter(meta.sessions))
             session = SiprecRecordingSession(session_id, self.scored_aor)
+            session.consent_ref = consent_ref
+            session.consent_scope = consent_scope
             session.remote_addr = remote_addr
             try:
                 session.apply_metadata(meta)
@@ -910,7 +980,12 @@ class SiprecSipHandler:
                 content_type=SDP_TYPE,
                 extra={"Supported": "siprec"},
             )
-        # Re-INVITE or UPDATE on an existing dialog.
+        # Re-INVITE or UPDATE on an existing dialog. Not
+        # re-validated against the consent ledger: this is
+        # the same session, not a new session open, so
+        # revocation takes effect at the next initial
+        # INVITE (ADR-049 item 3). A consent header here is
+        # ignored; the ref fixed at session open stands.
         assert dialog is not None
         dialog.remote_addr = remote_addr
         dialog.session.remote_addr = remote_addr

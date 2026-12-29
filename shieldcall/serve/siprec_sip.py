@@ -28,6 +28,19 @@ INVITE is therefore the call-opening act: the listener opens
 the runtime call itself (`rt.open_call(session_id)`) when a
 valid INVITE arrives, and closes it on BYE. The gate that
 replaces the pre-open rule is the `allowed_srcs` allowlist.
+
+Consent (ADR-049): the SRC presents the call's consent
+ledger ref in an X-ShieldCall-Consent-Ref header on the
+initial INVITE. `attach_siprec_listener` is the
+serving-layer entry, the equivalent of the websocket ingest
+routes: it resolves the ledger from
+SHIELDCALL_CONSENT_DB_PATH unless one is passed explicitly,
+refuses the attach when a configured ledger cannot be
+opened (before the SIP socket is bound), and the handler
+refuses an INVITE without a valid record before any
+session, runtime call, or media listener exists. The
+listener itself takes the ledger explicitly and reads no
+environment, like the adapters.
 """
 
 from __future__ import annotations
@@ -35,8 +48,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from ..governance.consent import (
+    ConsentLedger,
+    ConsentLedgerError,
+    consent_db_path_from_env,
+)
 from ..ingest.siprec import (
     SiprecError,
     SiprecRecordingSession,
@@ -47,6 +65,40 @@ from ..ingest.frame import MediaFrame
 from ..runtime.runtime import SidecarRuntime
 
 log = logging.getLogger(__name__)
+
+_consent_ledger_instance: Optional[ConsentLedger] = None
+_consent_ledger_path: Optional[str] = None
+
+
+def _consent_ledger() -> Optional[ConsentLedger]:
+    """Consent ledger for attach_siprec_listener (ADR-049).
+
+    Mirrors the Asterisk attach resolver (ADR-048):
+    SHIELDCALL_CONSENT_DB_PATH set means an initial INVITE
+    must present a valid consent ref or no session exists;
+    unset means no ledger, and the ref is recorded, not
+    validated. A configured path that cannot be opened
+    raises ConsentLedgerError on every attach: a broken
+    ledger must not degrade to no ledger. Cached per path,
+    rebuilt when the path changes, so tests can set the
+    env per case. This is a separate cached instance from
+    the HTTP app's and the Asterisk attach's, on the same
+    file when all are configured; validation queries the
+    database each time, so a revocation through any
+    instance is seen by the others.
+    """
+    global _consent_ledger_instance, _consent_ledger_path
+    path = consent_db_path_from_env()
+    if path != _consent_ledger_path:
+        # Open first, cache second: a path that fails to
+        # open must raise on every attach, not cache as
+        # "no ledger" after the first failure.
+        instance = ConsentLedger(path) if path is not None else None
+        if _consent_ledger_instance is not None:
+            _consent_ledger_instance.close()
+        _consent_ledger_instance = instance
+        _consent_ledger_path = path
+    return _consent_ledger_instance
 
 FrameSink = Callable[[str, List[MediaFrame], Optional[PacketAccounting]], None]
 """Called with (call_id, frames, accounting) for every batch of
@@ -199,6 +251,9 @@ class SiprecSipListener(asyncio.DatagramProtocol):
       recording session when an INVITE creates it / a BYE ends
       it. The serving layer opens and closes the runtime call
       here.
+    - consent_ledger: a governance ConsentLedger, or None,
+      passed to the handler (ADR-049). The listener reads
+      no environment; `attach_siprec_listener` resolves it.
     """
 
     def __init__(
@@ -212,6 +267,7 @@ class SiprecSipListener(asyncio.DatagramProtocol):
         on_frames: Optional[FrameSink] = None,
         on_session_started: Optional[Callable[[SiprecRecordingSession], None]] = None,
         on_session_ended: Optional[Callable[[SiprecRecordingSession], None]] = None,
+        consent_ledger: Any = None,
     ):
         self.scored_aor = scored_aor
         self.advertise_host = advertise_host
@@ -236,6 +292,7 @@ class SiprecSipListener(asyncio.DatagramProtocol):
             port_allocator=self._alloc_rtp_port,
             on_session_started=self._session_started,
             on_session_ended=self._session_ended,
+            consent_ledger=consent_ledger,
         )
 
     # -- lifecycle ------------------------------------------------------
@@ -375,6 +432,7 @@ async def attach_siprec_listener(
     sip_port: int = DEFAULT_SIP_PORT,
     rtp_port_range: Tuple[int, int] = (20000, 21000),
     allowed_srcs: Optional[Set[str]] = None,
+    consent_ledger: Any = None,
 ) -> SiprecSipListener:
     """Start a SIPREC listener feeding the runtime.
 
@@ -382,7 +440,22 @@ async def attach_siprec_listener(
     becomes the call id); BYE closes it. Frames are concatenated
     and pushed into the session's pipeline at 8 kHz. Returns the
     started listener; the caller owns stopping it.
+
+    Consent (ADR-049): the SRC presents the call's consent
+    ledger ref in an X-ShieldCall-Consent-Ref header on the
+    initial INVITE. The ledger is resolved from
+    SHIELDCALL_CONSENT_DB_PATH unless `consent_ledger` is
+    passed explicitly; passing None does not turn off
+    environment enforcement. A configured ledger that cannot
+    be opened refuses the attach before the SIP socket is
+    bound, rather than serving without the gate.
     """
+    if consent_ledger is None:
+        try:
+            consent_ledger = _consent_ledger()
+        except ConsentLedgerError as exc:
+            log.error("consent ledger unavailable: %s", exc)
+            raise
     def _push(call_id: str, frames: List[MediaFrame], accounting=None) -> None:
         live = rt.get_call(call_id)
         if live is None:
@@ -407,6 +480,7 @@ async def attach_siprec_listener(
         on_frames=_push,
         on_session_started=_started,
         on_session_ended=_ended,
+        consent_ledger=consent_ledger,
     )
     await listener.start()
     return listener
