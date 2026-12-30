@@ -1345,6 +1345,14 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
     # distinct URI per call is an operator obligation (ADR-014
     # item 9).
     #
+    # Consent (ADR-050): with SHIELDCALL_CONSENT_DB_PATH set, the
+    # metadata object must carry the consent ledger ref as
+    # "consent_ref", built per call, and the adapter refuses the
+    # metadata frame without a valid record. Every metadata field
+    # is operator-written, so the record cannot be bound to a leg
+    # of the call the way Telnyx binds it (ADR-046). Unset, the
+    # ref is recorded, not validated.
+    #
     # This route sends NOTHING back over the socket: no session
     # events, no error JSON. mod_audio_fork treats JSON text
     # frames from the server as control events (playback, kill,
@@ -1395,7 +1403,16 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
             # /v1/calls and create unbounded sessions.
             await ws.close(code=4404, reason="unknown call_id")
             return
-        stream = FreeSwitchMediaStream(call_id=call_id)
+        try:
+            ledger = _consent_ledger()
+        except ConsentLedgerError as exc:
+            # Configured but unreadable: refuse the connection
+            # rather than serve without the consent gate
+            # (ADR-050, same contract as the Vonage route).
+            log.error("consent ledger unavailable: %s", exc)
+            await ws.close(code=4503, reason="consent ledger unavailable")
+            return
+        stream = FreeSwitchMediaStream(call_id=call_id, consent_ledger=ledger)
         try:
             while True:
                 msg = await ws.receive()

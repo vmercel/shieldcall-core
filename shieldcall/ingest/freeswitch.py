@@ -40,6 +40,19 @@ guide and a mod_audio_fork streaming guide, read the same day):
   never sends them; the route sends nothing back at all
   (ADR-014 item 10).
 
+Consent (ADR-050): the operator puts the consent ledger ref in
+the metadata object as "consent_ref", built per call, and it
+arrives in the first text frame. With a consent ledger
+supplied, that frame is refused unless the ref validates for
+acoustic scope, so no session exists without a record (TDD
+sections 4 and 14.2); revocation takes effect at the next fork
+start. Every metadata field is operator-written, so unlike
+Telnyx (ADR-046) the record cannot be bound to a leg of the
+call. Without a ledger, the ref is recorded on the stream,
+never validated, and consent_scope stays None so the recording
+cannot be mistaken for a check. The ref is kept out of the
+generic metadata dict.
+
 What the protocol does NOT provide, and this adapter does not
 pretend otherwise: no stream identifier, call identifier,
 sequence number or timestamp defined by the module itself, and
@@ -62,6 +75,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from ..governance.consent import SCOPE_ACOUSTIC, ConsentLedgerError
 from .accounting import PacketAccounting
 from .frame import FRAME_SAMPLES_8K, MediaFrame
 
@@ -109,9 +123,14 @@ class FreeSwitchMediaStream:
       carries `call_id` it is checked against this binding
       (ADR-014 item 9); when it does not, the binding rests on
       the URI alone, and the route owns it.
+    - consent_ledger: a governance ConsentLedger, or None. With
+      one, the metadata frame's `consent_ref` must validate for
+      acoustic scope, or the frame is refused and the stream
+      never starts (ADR-050). Without one, the ref is recorded,
+      not validated.
     """
 
-    def __init__(self, call_id: str):
+    def __init__(self, call_id: str, consent_ledger: Any = None):
         if not call_id:
             raise FreeSwitchError("call_id is required")
         self.call_id = call_id
@@ -119,8 +138,13 @@ class FreeSwitchMediaStream:
         self.finished = False
         # The operator's metadata object, recorded for audit.
         # Extra fields are kept and ignored; only sample_rate,
-        # mix_type, call_id and stream_id are interpreted.
+        # mix_type, call_id and stream_id are interpreted. The
+        # one exception is consent_ref (ADR-050), which is read
+        # into consent_ref below and kept out of this dict.
         self.metadata: Dict[str, Any] = {}
+        self.consent_ref: Optional[str] = None
+        self.consent_scope: Optional[str] = None
+        self._consent_ledger = consent_ledger
         self.sample_rate: Optional[int] = None
         self.mix_type: Optional[str] = None
         self.stream_sid: str = ""
@@ -284,11 +308,52 @@ class FreeSwitchMediaStream:
         stream_id = parsed.get("stream_id")
         if stream_id is not None and not isinstance(stream_id, str):
             raise FreeSwitchError("metadata stream_id must be a string")
-        self.metadata = parsed
+        # Consent is checked before any stream state moves
+        # (ADR-050), after the format and call-binding checks
+        # above, so a refused metadata frame leaves the stream
+        # unstarted, records no metadata, and audio stays refused
+        # as audio before metadata.
+        consent_ref, consent_scope = self._check_consent(parsed)
+        self.metadata = {
+            key: value for key, value in parsed.items() if key != "consent_ref"
+        }
         self.sample_rate = sample_rate
         self.mix_type = mix_type
         self.stream_sid = stream_id or ""
+        self.consent_ref = consent_ref
+        self.consent_scope = consent_scope
         self.started = True
+
+    def _check_consent(self, parsed: Dict[str, Any]):
+        """Extract and, with a ledger, validate the consent ref
+        (ADR-050). Returns (consent_ref, consent_scope); scope is
+        None when no ledger checked anything. Raises
+        FreeSwitchError on a malformed ref or a refused record.
+        The ref value is never put in the error message.
+
+        No subject binding: every metadata field is written by
+        the operator presenting the ref, so checking the record
+        against one of them would prove nothing (ADR-050
+        item 3)."""
+        consent_ref = parsed.get("consent_ref")
+        if consent_ref is not None and not isinstance(consent_ref, str):
+            raise FreeSwitchError("metadata consent_ref must be a string")
+        if self._consent_ledger is None:
+            return consent_ref, None
+        try:
+            decision = self._consent_ledger.validate(
+                consent_ref, required_scope=SCOPE_ACOUSTIC
+            )
+        except ConsentLedgerError as exc:
+            # "Cannot check" is not authorized (ADR-040 item 3).
+            raise FreeSwitchError(f"consent check unavailable: {exc}") from exc
+        if not decision.allowed:
+            raise FreeSwitchError(
+                f"consent_ref refused ({decision.reason}): no valid "
+                "consent record, so no session exists (ADR-050)"
+            )
+        record = decision.record
+        return consent_ref, record.scope if record is not None else None
 
     # -- helpers --------------------------------------------------------
 
