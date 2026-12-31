@@ -44,7 +44,11 @@ from ..governance.signed_events import (
     signer_config_from_env,
 )
 from ..eval.corpora.independent_scripts import independent_scripts
-from ..ingest.amazon_connect import AmazonConnectError, AmazonConnectStream
+from ..ingest.amazon_connect import (
+    AmazonConnectConsentError,
+    AmazonConnectError,
+    AmazonConnectStream,
+)
 from ..ingest.freeswitch import FreeSwitchError, FreeSwitchMediaStream
 from ..ingest.inapp import InAppError, InAppMediaStream
 from ..ingest.telnyx import TelnyxError, TelnyxMediaStream
@@ -1265,6 +1269,21 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
     # frames are counted, never scored. The route adds no new
     # decision path: CSCF stays the production fusion, and the
     # sidecar stays recommend-only.
+    #
+    # Consent (ADR-051): with SHIELDCALL_CONSENT_DB_PATH set, the
+    # consumer must present the call's consent ledger ref in an
+    # X-ShieldCall-Consent-Ref header on the first fragment POST
+    # for a call (the fragment itself is written by Amazon
+    # Connect and carries no operator parameter object). That
+    # first POST is the session open: a refused record answers
+    # 403 and caches no stream, so a corrected header can retry;
+    # a configured ledger that cannot be opened answers 503
+    # rather than serving without the gate. Later POSTs are the
+    # same session and are not re-checked, and a ref header on
+    # them is ignored. The fragment carries no party number, so
+    # the record cannot be bound to a leg of the call the way
+    # Telnyx binds it (ADR-046). Unset, the ref is recorded on
+    # the stream, not validated.
 
     def _amazon_connect_tokens() -> Dict[str, str]:
         multi = os.environ.get("SHIELDCALL_AMAZON_CONNECT_TOKENS", "").strip()
@@ -1304,10 +1323,48 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
         streams = app.state.amazon_connect_streams
         stream = streams.get(call_id)
         if stream is None:
-            stream = AmazonConnectStream(call_id=call_id)
+            # Session open (ADR-051): resolve the shared ledger
+            # and construct the stream with the presented ref.
+            # A refusal caches nothing, so the consumer can
+            # retry the first fragment with a corrected header.
+            try:
+                ledger = _consent_ledger()
+            except ConsentLedgerError as exc:
+                # Configured but unreadable: refuse rather than
+                # serve without the consent gate (ADR-051, the
+                # HTTP analogue of the websocket routes' 4503).
+                log.error("consent ledger unavailable: %s", exc)
+                raise HTTPException(
+                    status_code=503, detail="consent ledger unavailable"
+                ) from exc
+            consent_ref = (
+                request.headers.get("x-shieldcall-consent-ref") or ""
+            ).strip() or None
+            try:
+                stream = AmazonConnectStream(
+                    call_id=call_id,
+                    consent_ref=consent_ref,
+                    consent_ledger=ledger,
+                )
+            except AmazonConnectConsentError as exc:
+                raise HTTPException(
+                    status_code=503 if exc.unavailable else 403,
+                    detail=str(exc),
+                ) from exc
             streams[call_id] = stream
         try:
             frames = stream.feed_fragment(body)
+        except AmazonConnectConsentError as exc:
+            # The first fragment re-validated and the record no
+            # longer holds (ADR-051 item 3): the stream is
+            # finished, so evict it and a corrected ref can
+            # open a fresh session for the same call.
+            if stream.is_finished and streams.get(call_id) is stream:
+                streams.pop(call_id, None)
+            raise HTTPException(
+                status_code=503 if exc.unavailable else 403,
+                detail=str(exc),
+            ) from exc
         except AmazonConnectError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         inbound = [f for f in frames if f.track == "inbound"]

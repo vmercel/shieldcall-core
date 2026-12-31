@@ -39,6 +39,24 @@ consumer decodes them as pcm_s16le). The payload format is
 therefore pinned by the fragment's MimeType tag, never by
 CodecID (see ADR-013 item 5). A fragment whose MimeType
 does not say L16 at 8000 Hz mono is refused.
+
+Consent (ADR-051): the fragment is written by Amazon
+Connect, not by the operator, and its Tags carry no
+operator parameter object, so the consent ledger ref cannot
+travel in band. The operator's KVS consumer presents it
+when constructing this stream (the route reads it from an
+X-ShieldCall-Consent-Ref header on the first fragment
+POST, the same header name SIPREC uses, ADR-049). With a
+consent ledger supplied, construction is refused unless
+the ref validates for acoustic scope, and the first
+fragment re-validates it, so no session exists without a
+record (TDD sections 4 and 14.2); revocation takes effect
+at the next session open. The fragment carries no party
+number, so unlike Telnyx (ADR-046) the record cannot be
+bound to a leg of the call. Without a ledger, the ref is
+recorded on the stream, never validated, and
+consent_scope stays None so the recording cannot be
+mistaken for a check.
 """
 
 from __future__ import annotations
@@ -48,10 +66,15 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from ..governance.consent import SCOPE_ACOUSTIC, ConsentLedgerError
 from .accounting import PacketAccounting
 from .frame import FRAME_SAMPLES_8K, MediaFrame
 
-__all__ = ["AmazonConnectError", "AmazonConnectStream"]
+__all__ = [
+    "AmazonConnectConsentError",
+    "AmazonConnectError",
+    "AmazonConnectStream",
+]
 
 SAMPLE_RATE = 8000
 """The only sample rate this adapter accepts (see ADR-013)."""
@@ -137,6 +160,20 @@ class AmazonConnectError(ValueError):
     track, a timecode overlap, or a binding mismatch. The caller
     should reject the fragment; the adapter never guesses its
     way past one."""
+
+
+class AmazonConnectConsentError(AmazonConnectError):
+    """A consent refusal (ADR-051): no valid record at session
+    open, or the ledger could not be reached. A subclass so
+    existing AmazonConnectError handling still catches it,
+    while the route can answer 403 (refused record) or 503
+    (``unavailable``: the check itself could not run) instead
+    of the 400 a malformed fragment gets. The ref value is
+    never in the message."""
+
+    def __init__(self, message: str, unavailable: bool = False):
+        super().__init__(message)
+        self.unavailable = unavailable
 
 
 class _Element:
@@ -339,12 +376,35 @@ class AmazonConnectStream:
     - Fragments must be fed in order, one complete fragment
       per call, as reassembled by the operator's KVS
       consumer from the GetMedia byte stream.
+    - consent_ref: the consent ledger ref for this call,
+      presented by the operator's consumer at construction
+      because the fragment carries no operator parameter
+      object (ADR-051).
+    - consent_ledger: a governance ConsentLedger, or None.
+      With one, `consent_ref` must validate for acoustic
+      scope at construction, and again at the first
+      fragment, or the session is refused. Without one, the
+      ref is recorded, not validated.
     """
 
-    def __init__(self, call_id: str):
+    def __init__(
+        self,
+        call_id: str,
+        consent_ref: Optional[str] = None,
+        consent_ledger: Any = None,
+    ):
         if not call_id:
             raise AmazonConnectError("call_id is required")
+        if consent_ref is not None and not isinstance(consent_ref, str):
+            raise AmazonConnectError("consent_ref must be a string")
         self.call_id = call_id
+        self.consent_ref = consent_ref
+        self.consent_scope: Optional[str] = None
+        self._consent_ledger = consent_ledger
+        # False until one fragment has been fed successfully:
+        # that first fragment is where the media session
+        # actually opens, so it re-validates (ADR-051).
+        self._opened = False
         self.finished = False
         self.mime_type: Optional[str] = None
         self.track_map: Dict[str, int] = {}
@@ -365,6 +425,40 @@ class AmazonConnectStream:
             "lost_samples": 0,
             "discarded_on_close": 0,
         }
+        if consent_ledger is not None:
+            # Construction is this adapter's session open
+            # (ADR-051 item 2): refuse here, before any
+            # fragment is accepted, rather than after audio
+            # arrives. The object is not handed out on
+            # refusal.
+            self.consent_scope = self._validate_consent()
+
+    def _validate_consent(self) -> Optional[str]:
+        """Validate the presented ref against the ledger
+        (ADR-051). Returns the validated scope. Raises
+        AmazonConnectConsentError on a refused record or an
+        unreachable ledger.
+
+        No subject binding: a fragment carries the ContactId
+        and InstanceId but no party number, and a number
+        asserted by the same consumer presenting the ref
+        would prove nothing (ADR-051 item 4)."""
+        try:
+            decision = self._consent_ledger.validate(
+                self.consent_ref, required_scope=SCOPE_ACOUSTIC
+            )
+        except ConsentLedgerError as exc:
+            # "Cannot check" is not authorized (ADR-040 item 3).
+            raise AmazonConnectConsentError(
+                f"consent check unavailable: {exc}", unavailable=True
+            ) from exc
+        if not decision.allowed:
+            raise AmazonConnectConsentError(
+                f"consent_ref refused ({decision.reason}): no valid "
+                "consent record, so no session exists (ADR-051)"
+            )
+        record = decision.record
+        return record.scope if record is not None else None
 
     # -- public ---------------------------------------------------------
 
@@ -392,6 +486,28 @@ class AmazonConnectStream:
         AmazonConnectError on any protocol violation."""
         if self.finished:
             raise AmazonConnectError("fragment received after the stream finished")
+        if not self._opened and self._consent_ledger is not None:
+            # The media session opens at the first fragment,
+            # which can be some time after construction: the
+            # consumer opens the call, then starts pulling
+            # GetMedia. Re-check so a revocation or expiry in
+            # that gap is refused before any frame is
+            # produced (ADR-051 item 3). Later fragments are
+            # not re-checked: revocation mid-stream takes
+            # effect at the next session open (TDD 14.2), as
+            # on every other adapter. A malformed first
+            # fragment does not open the session, so the next
+            # fragment is checked again.
+            try:
+                self.consent_scope = self._validate_consent()
+            except AmazonConnectConsentError:
+                # Terminal, as on Asterisk (ADR-048): no
+                # further fragment is scored under a record
+                # that no longer holds. The route evicts a
+                # finished stream, so a corrected ref can
+                # open a fresh session for the same call.
+                self.finished = True
+                raise
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise AmazonConnectError("fragment must be bytes")
         fragment = bytes(data)
@@ -418,6 +534,7 @@ class AmazonConnectStream:
         for cluster in segment.children_of(ID_CLUSTER):
             frames.extend(self._read_cluster(cluster, timecode_scale_ns))
         self._stats["fragments"] += 1
+        self._opened = True
         return frames
 
     def finish(self) -> None:
