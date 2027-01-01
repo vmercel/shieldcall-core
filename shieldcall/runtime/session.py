@@ -36,7 +36,26 @@ class CallSession:
     closed: bool = False
     last_text: str = ""
     n_turns: int = 0
+    # Transcripts refused by the consent scope gate
+    # (ADR-052): counted, never stored.
+    language_blocked_turns: int = 0
     _trace: List[Decision] = field(default_factory=list)
+
+    @property
+    def consent_scope(self) -> Optional[str]:
+        """The bound consent scope, or None when unbound."""
+        return self.pipeline.consent_scope
+
+    def bind_consent_scope(self, scope: Optional[str]) -> None:
+        """Bind the adapter-validated consent scope (ADR-052).
+
+        Forwarded to the pipeline, which only ever narrows.
+        When the bind restricts language, any stored
+        transcript text is cleared with the pipeline state.
+        """
+        self.pipeline.bind_consent_scope(scope)
+        if not self.pipeline.language_authorized:
+            self.last_text = ""
 
     def push_audio(self, samples: np.ndarray, sample_rate: int) -> List[SessionEvent]:
         if self.closed:
@@ -53,7 +72,7 @@ class CallSession:
         for ev in self.pipeline.push_audio(samples, sample_rate):
             self.frames += 1
             decision = None
-            asr_bypassed = not asr_ok
+            asr_bypassed = (not asr_ok) or not self.pipeline.language_authorized
             if ev.risk is not None:
                 perc = self.agent.perceive_risk(ev.risk)
                 decision = self.agent.step(perc)
@@ -121,6 +140,11 @@ class CallSession:
 
     def push_transcript(self, text: str, timestamp_sec: float) -> None:
         if self.closed or self.shed:
+            return
+        if not self.pipeline.language_authorized:
+            # ADR-052: counted, not stored, not scored,
+            # and the ASR breaker is not touched.
+            self.language_blocked_turns += 1
             return
         if not self.breaker.allow():
             self.breaker.record_failure()

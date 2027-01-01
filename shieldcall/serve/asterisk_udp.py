@@ -284,5 +284,9 @@ async def attach_asterisk_listener(
         consent_ref=consent_ref,
         consent_ledger=consent_ledger,
     )
+    # ADR-052: bind the validated scope after stream
+    # construction and before the port is bound, so no
+    # datagram can reach the pipeline ahead of it.
+    sess.bind_consent_scope(listener.stream.consent_scope)
     await listener.start()
     return listener

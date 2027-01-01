@@ -484,6 +484,7 @@ def _last_event_dict(sess: CallSession, events: Optional[List[SessionEvent]] = N
         "stage": risk.discourse_stage if risk else "",
         "n_turns": int(sess.n_turns),
         "last_text": sess.last_text,
+        "consent_scope": sess.consent_scope,
     }
     config = _event_signer()
     if config is not None and risk is not None:
@@ -992,6 +993,9 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                     await ws.send_json({"type": "error", "detail": str(exc)})
                     await ws.close(code=4400, reason=str(exc)[:120])
                     return
+                # ADR-052: bind the validated scope before
+                # any frame from this message is pushed.
+                sess.bind_consent_scope(stream.consent_scope)
                 if frames or accounting is not None:
                     t0 = time.perf_counter()
                     events = sess.push_frames(frames, accounting)
@@ -1097,6 +1101,9 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                     await ws.send_json({"type": "error", "detail": str(exc)})
                     await ws.close(code=4400, reason=str(exc)[:120])
                     return
+                # ADR-052: bind the validated scope before
+                # any frame from this message is pushed.
+                sess.bind_consent_scope(stream.consent_scope)
                 if frames or accounting is not None:
                     t0 = time.perf_counter()
                     events = sess.push_frames(frames, accounting)
@@ -1226,6 +1233,9 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                     await ws.send_json({"type": "error", "detail": str(exc)})
                     await ws.close(code=4400, reason=str(exc)[:120])
                     return
+                # ADR-052: bind the validated scope before
+                # any frame from this message is pushed.
+                sess.bind_consent_scope(stream.consent_scope)
                 if frames:
                     t0 = time.perf_counter()
                     events = sess.push_frames(frames)
@@ -1352,6 +1362,9 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                     detail=str(exc),
                 ) from exc
             streams[call_id] = stream
+        # ADR-052: bind the validated scope before the
+        # fragment's frames can reach the pipeline.
+        sess.bind_consent_scope(stream.consent_scope)
         try:
             frames = stream.feed_fragment(body)
         except AmazonConnectConsentError as exc:
@@ -1489,6 +1502,9 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                     # read by mod_audio_fork as a control event.
                     await ws.close(code=4400, reason=str(exc)[:120])
                     return
+                # ADR-052: bind the validated scope before
+                # any frame from this message is pushed.
+                sess.bind_consent_scope(stream.consent_scope)
                 if frames:
                     t0 = time.perf_counter()
                     sess.push_frames(frames)
@@ -1588,6 +1604,9 @@ def create_app(runtime: Optional[SidecarRuntime] = None) -> FastAPI:
                     await ws.send_json({"type": "error", "detail": str(exc)})
                     await ws.close(code=4400, reason=str(exc)[:120])
                     return
+                # ADR-052: bind the validated scope before
+                # any frame from this message is pushed.
+                sess.bind_consent_scope(stream.consent_scope)
                 if frames or accounting is not None:
                     t0 = time.perf_counter()
                     events = sess.push_frames(frames, accounting)

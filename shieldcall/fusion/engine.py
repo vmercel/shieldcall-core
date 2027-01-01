@@ -129,6 +129,18 @@ class FusionEngine:
         self._last_linguistic = score
         self._li_hist.append(score.fraud_prob)
 
+    def clear_linguistic(self) -> None:
+        """Drop linguistic evidence, keep acoustic (ADR-052).
+
+        Called when a restricting consent scope binds after
+        language state was gathered: fusion returns to its
+        no-linguistic state (fraud 0.0, confidence 0.0)
+        without wiping acoustic history.
+        """
+        self._last_linguistic = None
+        self._li_hist.clear()
+        self._last_coact = 0.0
+
     def _coactivation(self) -> float:
         """
         Measure concurrent elevation of both streams inside the causal window.

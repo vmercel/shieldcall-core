@@ -28,6 +28,7 @@ from .linguistic.scorer import LinguisticFraudScorer, LinguisticScore
 from .linguistic.asr_bridge import ASRBridge, PassthroughASR, TranscriptFragment
 from .fusion.engine import FusionEngine, FusedRisk
 from .fusion.coupling import StageAlignedCoupling
+from .governance.consent import SCOPE_ACOUSTIC_LANGUAGE, scope_covers
 from .acoustic.changepoint import StreamingCUSUM
 from .adaptation.hooks import AdaptationBuffer, AdaptationExample
 from .adaptation.coverage import CoverageDebtTracker
@@ -142,6 +143,13 @@ class ShieldCallPipeline:
             use_conformal=self.config.use_conformal,
         )
         self.asr: ASRBridge = asr or PassthroughASR()
+        # Consent scope bound at session open (ADR-052).
+        # None means no ledger validated anything: the
+        # staged behaviour, language unrestricted. A bound
+        # scope that does not cover acoustic+language
+        # disables the language stream.
+        self._consent_scope: Optional[str] = None
+        self.language_blocked_turns: int = 0
         self.adaptation_buffer = AdaptationBuffer()
         self.coverage = CoverageDebtTracker()
         self.cusum = StreamingCUSUM()
@@ -214,6 +222,45 @@ class ShieldCallPipeline:
     def last_passport(self) -> Optional[PassportVector]:
         """Latest Channel Passport vector, or None when none emitted yet."""
         return self._last_passport
+
+    @property
+    def consent_scope(self) -> Optional[str]:
+        """The bound consent scope, or None when unbound."""
+        return self._consent_scope
+
+    @property
+    def language_authorized(self) -> bool:
+        """True when language analysis may run (ADR-052).
+
+        Unbound (no ledger) keeps the staged behaviour.
+        A bound scope must cover acoustic+language;
+        unknown values fail closed via scope_covers.
+        """
+        if self._consent_scope is None:
+            return True
+        return scope_covers(self._consent_scope, SCOPE_ACOUSTIC_LANGUAGE)
+
+    def bind_consent_scope(self, scope: Optional[str]) -> None:
+        """Bind the validated consent scope for this call.
+
+        None binds nothing (no ledger validated a record).
+        The scope only ever narrows: once a restricting
+        scope has bound, a later wider scope does not
+        widen the session (ADR-052 item 2). Binding a
+        restriction clears language state gathered before
+        it, so earlier linguistic evidence stops
+        influencing risk.
+        """
+        if scope is None:
+            return
+        was_authorized = self.language_authorized
+        if self._consent_scope is not None and not was_authorized:
+            return
+        self._consent_scope = scope
+        if was_authorized and not self.language_authorized:
+            self.linguistic.reset()
+            self.asr.reset()
+            self.fusion.clear_linguistic()
 
     @property
     def passport_history(self) -> List[PassportVector]:
@@ -366,6 +413,8 @@ class ShieldCallPipeline:
         self.cusum.reset()
         self.sapc.reset()
         self._last_risk = None
+        self._consent_scope = None
+        self.language_blocked_turns = 0
         self._reset_passport()
         if self.shadow is not None:
             self.shadow.reset()
@@ -382,6 +431,16 @@ class ShieldCallPipeline:
         return events
 
     def push_transcript(self, text: str, timestamp_sec: float) -> LinguisticScore:
+        if not self.language_authorized:
+            # ADR-052: counted, not stored, not scored.
+            # Confidence 0.0 marks "not measured".
+            self.language_blocked_turns += 1
+            return LinguisticScore(
+                timestamp_sec=float(timestamp_sec),
+                fraud_prob=0.0,
+                confidence=0.0,
+                discourse_stage="",
+            )
         frag = self.asr.push_text(text, timestamp_sec)
         score = self.linguistic.update(frag.text, frag.timestamp_sec)
         self.fusion.update_linguistic(score)
@@ -422,7 +481,14 @@ class ShieldCallPipeline:
             gap = self.acoustic.memory.coverage_gap(ac.embedding)
             self.coverage.observe_gap(gap)
 
-        transcripts = self.asr.push_audio(frame.samples, frame.sample_rate, frame.timestamp_sec)
+        # ADR-052: under an acoustic-only scope the ASR
+        # bridge is not called at all, so no audio leaves
+        # for transcription and no fragment exists.
+        transcripts = (
+            self.asr.push_audio(frame.samples, frame.sample_rate, frame.timestamp_sec)
+            if self.language_authorized
+            else []
+        )
         li_score: Optional[LinguisticScore] = None
         factorial: Optional[FactorialState] = None
         for frag in transcripts:

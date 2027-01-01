@@ -465,7 +465,11 @@ async def attach_siprec_listener(
         rt.observe_frame_ms((time.perf_counter() - t0) * 1000.0)
 
     def _started(session: SiprecRecordingSession) -> None:
-        rt.open_call(session.call_id)
+        # ADR-052: the recording session carries the scope
+        # validated on the INVITE (ADR-049); bind it to the
+        # runtime session before any RTP frame is pushed.
+        sess = rt.open_call(session.call_id)
+        sess.bind_consent_scope(session.consent_scope)
 
     def _ended(session: SiprecRecordingSession) -> None:
         rt.close_call(session.call_id)
