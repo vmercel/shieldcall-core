@@ -44,11 +44,15 @@ def main() -> int:
                     help="1.0 = real-time pace, 0 = as fast as possible")
     ap.add_argument("--full", action="store_true",
                     help="run all scenarios, not just the demo set")
+    ap.add_argument("--warn-threshold", type=float, default=0.80,
+                    help="EMA warn threshold. Default 0.80 belongs to "
+                         "the baseline scorer. Use 0.68 for the sprint 2 "
+                         "SSL scorer with its Platt map (ADR-056).")
     args = ap.parse_args()
 
     print("ShieldCall field test demo (constructed calls, known ground truth)")
     print(f"feed: {args.feed} | scorer: {args.scorer} | chunk: 0.5s | "
-          f"warn: smoothed score >= 0.80 for 2 chunks")
+          f"warn: smoothed score >= {args.warn_threshold:.2f} for 2 chunks")
     print("Audio is real ASVspoof 2019 LA speech stitched into calls.")
     print("No live carrier, no real call centre. See README for limits.")
     print()
@@ -89,8 +93,9 @@ def main() -> int:
                   f"{'--' if r.prob_spoof is None else format(r.prob_spoof, '.2f')}"
                   f"{tag}")
 
-        results = harness.run_scenario(sc, scorer, feed=args.feed,
-                                       pace=args.pace, on_chunk=show)
+        results = harness.run_scenario(
+            sc, scorer, feed=args.feed, pace=args.pace, on_chunk=show,
+            warn=harness.WarnConfig(threshold=args.warn_threshold))
         all_results[sc.scenario_id] = results
         m = harness.scenario_metrics(sc, results)
         print(f"  -> warns {m['warn_events']} (true {m['true_warns']}, "

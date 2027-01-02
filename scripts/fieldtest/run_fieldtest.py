@@ -26,6 +26,10 @@ def main() -> int:
     ap.add_argument("--feed", default="twilio_loopback",
                     choices=list(harness.FEEDS))
     ap.add_argument("--pace", type=float, default=0.0)
+    ap.add_argument("--warn-threshold", type=float, default=0.80,
+                    help="EMA warn threshold. Default 0.80 belongs to "
+                         "the baseline scorer. Use 0.68 for the sprint 2 "
+                         "SSL scorer with its Platt map (ADR-056).")
     ap.add_argument("--out", default=os.path.join(HERE, "results"))
     args = ap.parse_args()
 
@@ -34,8 +38,9 @@ def main() -> int:
     all_results = {}
     t0 = time.time()
     for sc in scenarios:
-        results = harness.run_scenario(sc, scorer, feed=args.feed,
-                                       pace=args.pace)
+        results = harness.run_scenario(
+            sc, scorer, feed=args.feed, pace=args.pace,
+            warn=harness.WarnConfig(threshold=args.warn_threshold))
         all_results[sc.scenario_id] = results
         m = harness.scenario_metrics(sc, results)
         print(f"{sc.scenario_id:24s} dur {m['duration_sec']:5.1f}s "
@@ -50,8 +55,8 @@ def main() -> int:
         "feed": args.feed,
         "pace": args.pace,
         "chunk_sec": harness.CHUNK_SEC,
-        "warn_rule": "EMA alpha 0.5 >= 0.80 for 2 consecutive chunks, "
-                     "rearm below 0.40 for 2 chunks",
+        "warn_rule": f"EMA alpha 0.5 >= {args.warn_threshold:.2f} for 2 "
+                     "consecutive chunks, rearm below 0.40 for 2 chunks",
         "constructed_calls": True,
         "data": "ASVspoof 2019 LA test split utterances, unseen attacks",
         "audio_sec": round(audio_sec, 1),
