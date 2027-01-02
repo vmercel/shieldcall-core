@@ -364,12 +364,17 @@ def chunk_ground_truth(scenario: Scenario, t0: float, t1: float) -> str:
 
 def run_scenario(scenario: Scenario, scorer, feed: str = "twilio_loopback",
                  warn: WarnConfig = WarnConfig(), pace: float = 0.0,
-                 on_chunk: Optional[Callable[[ChunkResult], None]] = None
+                 on_chunk: Optional[Callable[[ChunkResult], None]] = None,
+                 policy_spec: Optional[dict] = None
                  ) -> List[ChunkResult]:
     """Feed one constructed call chunk by chunk and score it.
 
     pace: 0 means faster than real time, timing still recorded per
     chunk. pace=1.0 sleeps so chunks arrive at real-time pace.
+    policy_spec, when given, replaces the fixed EMA warn block with
+    policy.make_policy(policy_spec) fed chunk probabilities, None
+    for abstain. Frozen v9 spec sits in weights/frozen_field_config.json.
+    Without it the old EMA rule runs, unchanged.
     """
     audio = build_call_audio(scenario)
     chunks = FEEDS[feed](scenario, audio)
@@ -379,6 +384,10 @@ def run_scenario(scenario: Scenario, scorer, feed: str = "twilio_loopback",
     over = 0
     under = 0
     warn_active = False
+    pol = None
+    if policy_spec is not None:
+        import policy as _policy
+        pol = _policy.make_policy(policy_spec)
     t_wall0 = time.time()
     for chunk in chunks:
         if pace > 0:
@@ -393,18 +402,22 @@ def run_scenario(scenario: Scenario, scorer, feed: str = "twilio_loopback",
         reason = out.get("abstain_reason", "") if prob is None else ""
         if prob is not None:
             prob = float(min(1.0, max(0.0, prob)))
-            ema = prob if ema is None else (
-                warn.ema_alpha * prob + (1 - warn.ema_alpha) * ema)
-            over = over + 1 if ema >= warn.threshold else 0
-            under = under + 1 if ema < warn.rearm_below else 0
         warn_started = False
-        if not warn_active and over >= warn.confirm_chunks:
-            warn_active = True
-            warn_started = True
-            under = 0
-        elif warn_active and under >= warn.rearm_chunks:
-            warn_active = False
-            over = 0
+        if pol is not None:
+            warn_started, warn_active, ema = pol.update(prob)
+        else:
+            if prob is not None:
+                ema = prob if ema is None else (
+                    warn.ema_alpha * prob + (1 - warn.ema_alpha) * ema)
+                over = over + 1 if ema >= warn.threshold else 0
+                under = under + 1 if ema < warn.rearm_below else 0
+            if not warn_active and over >= warn.confirm_chunks:
+                warn_active = True
+                warn_started = True
+                under = 0
+            elif warn_active and under >= warn.rearm_chunks:
+                warn_active = False
+                over = 0
         r = ChunkResult(
             scenario_id=scenario.scenario_id, chunk_index=chunk.index,
             t_start=chunk.t_start, t_end=chunk.t_end,

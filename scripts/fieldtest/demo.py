@@ -36,8 +36,9 @@ def dial(prob) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--scorer", default="baseline",
-                    help="baseline, pipeline, or module.path:ClassName")
+    ap.add_argument("--scorer", default="frozen_v9",
+                    help="frozen_v9 (default, frozen policy), baseline, "
+                         "pipeline, or module.path:ClassName")
     ap.add_argument("--feed", default="twilio_loopback",
                     choices=list(harness.FEEDS))
     ap.add_argument("--pace", type=float, default=0.0,
@@ -50,9 +51,18 @@ def main() -> int:
                          "SSL scorer with its Platt map (ADR-056).")
     args = ap.parse_args()
 
+    policy_spec = None
+    if args.scorer == "frozen_v9":
+        from field_scorer import frozen_policy_spec
+        policy_spec = frozen_policy_spec()
     print("ShieldCall field test demo (constructed calls, known ground truth)")
-    print(f"feed: {args.feed} | scorer: {args.scorer} | chunk: 0.5s | "
-          f"warn: smoothed score >= {args.warn_threshold:.2f} for 2 chunks")
+    if policy_spec is not None:
+        print(f"feed: {args.feed} | scorer: {args.scorer} | chunk: 0.5s | "
+              "warn: frozen v9 OR policy, scaled accumulator warn 3.25 "
+              "or EMA 0.80 confirm 2 (ADR-057)")
+    else:
+        print(f"feed: {args.feed} | scorer: {args.scorer} | chunk: 0.5s | "
+              f"warn: smoothed score >= {args.warn_threshold:.2f} for 2 chunks")
     print("Audio is real ASVspoof 2019 LA speech stitched into calls.")
     print("No live carrier, no real call centre. See README for limits.")
     print()
@@ -87,15 +97,22 @@ def main() -> int:
                 tag = "  *** WARN ***"
             elif r.warn_active:
                 tag = "  (warn active)"
-            prob = r.smoothed if r.smoothed is not None else r.prob_spoof
-            print(f"  t={r.t_start:5.1f}s truth={r.ground_truth:9s} "
-                  f"{dial(prob)} raw="
-                  f"{'--' if r.prob_spoof is None else format(r.prob_spoof, '.2f')}"
-                  f"{tag}")
+            if policy_spec is not None:
+                print(f"  t={r.t_start:5.1f}s truth={r.ground_truth:9s} "
+                      f"{dial(r.prob_spoof)} state="
+                      f"{'--' if r.smoothed is None else format(r.smoothed, '.3f')}"
+                      f"{tag}")
+            else:
+                prob = r.smoothed if r.smoothed is not None else r.prob_spoof
+                print(f"  t={r.t_start:5.1f}s truth={r.ground_truth:9s} "
+                      f"{dial(prob)} raw="
+                      f"{'--' if r.prob_spoof is None else format(r.prob_spoof, '.2f')}"
+                      f"{tag}")
 
         results = harness.run_scenario(
             sc, scorer, feed=args.feed, pace=args.pace, on_chunk=show,
-            warn=harness.WarnConfig(threshold=args.warn_threshold))
+            warn=harness.WarnConfig(threshold=args.warn_threshold),
+            policy_spec=policy_spec)
         all_results[sc.scenario_id] = results
         m = harness.scenario_metrics(sc, results)
         print(f"  -> warns {m['warn_events']} (true {m['true_warns']}, "

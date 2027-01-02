@@ -10,6 +10,16 @@ One command demo:
 cd scripts/fieldtest && ./run_demo.sh
 ```
 
+Default since 2027-01-02 is the frozen v9 scorer and warn policy
+(ADR-057): V2-safe stacker on a 2 s rolling window, OR policy with
+scaled accumulator warn 3.25 or EMA 0.80 confirm 2. Measured
+5 of 6 spoof scenarios warned, 0 false warns, median time to warn
+1.0 s, mean chunk score time about 440 ms against the 500 ms
+cadence. It needs torch and transformers. run_demo.sh takes
+SHIELDCALL_FIELD_PYTHON, else the Dec 24 ssl venv on this VM,
+else the core venv. Old baseline stays reachable with
+`./run_demo.sh --scorer baseline`, fixed EMA warn rule.
+
 Full field test set, results saved to `results/`:
 
 ```bash
@@ -166,6 +176,10 @@ Drop in a new detector with no harness change:
 
 Shipped scorers:
 
+- `frozen_v9` (default): field_scorer.py FrozenFieldScorer, frozen
+  config and weights in `weights/`, warn policy from policy.py.
+  See ADR-057 for gates and limits, including the calibration
+  false warn rate of about 36 per bona hour.
 - `baseline`: LFCC frames from the actual chunk audio, diagonal GMM
   bona fide vs spoof trained on train-split audio put through the
   same wire path, Platt calibration on dev wire audio. Clean-cache

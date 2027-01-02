@@ -22,7 +22,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--scorer", default="baseline")
+    ap.add_argument("--scorer", default="frozen_v9",
+                    help="frozen_v9 (default, frozen policy), baseline, "
+                         "pipeline, or module.path:ClassName")
     ap.add_argument("--feed", default="twilio_loopback",
                     choices=list(harness.FEEDS))
     ap.add_argument("--pace", type=float, default=0.0)
@@ -33,6 +35,10 @@ def main() -> int:
     ap.add_argument("--out", default=os.path.join(HERE, "results"))
     args = ap.parse_args()
 
+    policy_spec = None
+    if args.scorer == "frozen_v9":
+        from field_scorer import frozen_policy_spec
+        policy_spec = frozen_policy_spec()
     scorer = scorers.load_scorer(args.scorer)
     scenarios = harness.build_scenarios()
     all_results = {}
@@ -40,7 +46,8 @@ def main() -> int:
     for sc in scenarios:
         results = harness.run_scenario(
             sc, scorer, feed=args.feed, pace=args.pace,
-            warn=harness.WarnConfig(threshold=args.warn_threshold))
+            warn=harness.WarnConfig(threshold=args.warn_threshold),
+            policy_spec=policy_spec)
         all_results[sc.scenario_id] = results
         m = harness.scenario_metrics(sc, results)
         print(f"{sc.scenario_id:24s} dur {m['duration_sec']:5.1f}s "
@@ -55,8 +62,12 @@ def main() -> int:
         "feed": args.feed,
         "pace": args.pace,
         "chunk_sec": harness.CHUNK_SEC,
-        "warn_rule": f"EMA alpha 0.5 >= {args.warn_threshold:.2f} for 2 "
-                     "consecutive chunks, rearm below 0.40 for 2 chunks",
+        "warn_rule": ("frozen v9 OR policy: scaled accumulator warn 3.25 "
+                      "or EMA 0.80 confirm 2 (ADR-057)"
+                      if policy_spec is not None else
+                      f"EMA alpha 0.5 >= {args.warn_threshold:.2f} for 2 "
+                      "consecutive chunks, rearm below 0.40 for 2 chunks"),
+        "warn_policy_spec": policy_spec,
         "constructed_calls": True,
         "data": "ASVspoof 2019 LA test split utterances, unseen attacks",
         "audio_sec": round(audio_sec, 1),

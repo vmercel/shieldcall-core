@@ -271,6 +271,9 @@ class PipelineScorer:
 
 
 def load_scorer(spec: str):
+    if spec == "frozen_v9":
+        from field_scorer import FrozenFieldScorer
+        return FrozenFieldScorer()
     if spec == "baseline":
         return BaselineLfccGmmScorer()
     if spec == "pipeline":
